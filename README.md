@@ -136,7 +136,7 @@ and `Config::from_jdbc_string(…)` are both supported, or build one fluently wi
 | `serde` | `Serialize`/`Deserialize` for result types | |
 | `sql-browser-tokio` / `-smol` | Resolve named instances via SQL Browser | |
 | `integrated-auth-gssapi` | Kerberos/GSSAPI integrated auth (Unix) | |
-| `sspi-rs` | Windows-style NTLM auth on Linux/macOS without Kerberos | |
+| `sspi-rs` | Windows-style NTLM auth on Linux/macOS without Kerberos (requires Rust 1.93) | |
 
 The three TLS backends are mutually exclusive. See the [docs](https://docs.rs/tiberius-ng)
 for the full API.
@@ -166,6 +166,17 @@ mutual TLS with `Config::client_certificate(…)`.
 Authentication methods: `AuthMethod::sql_server(...)`, `AuthMethod::windows(...)`
 (SSPI on Windows, `sspi-rs` NTLM on Unix), `AuthMethod::Integrated` (Kerberos on
 Unix with `integrated-auth-gssapi`), and `AuthMethod::aad_token(...)` for Azure AD.
+
+## Timeouts
+
+Use `Config::handshake_timeout` to bound the TDS handshake over a connected
+transport. `Config::command_timeout` bounds the wait for each response token.
+Both are optional. Use `Client::execute_with_command_timeout` to override the
+response deadline for one execution on the same connection.
+
+A response timeout may leave unread data on the wire. Drop the client on
+`TimedOut` and discard it from any connection pool. The server outcome may be
+unknown, so reconcile it before retrying writes.
 
 ## Compatibility
 

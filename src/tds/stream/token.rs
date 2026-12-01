@@ -1,6 +1,6 @@
 use crate::tds::codec::TokenSspi;
 use crate::{
-    client::Connection,
+    client::{wait_for, Connection},
     tds::codec::{
         TokenAltMetaData, TokenAltRow, TokenColInfo, TokenColMetaData, TokenDone, TokenEnvChange,
         TokenError, TokenFeatureExtAck, TokenFedAuthInfo, TokenInfo, TokenLoginAck, TokenOrder,
@@ -316,55 +316,74 @@ where
     }
 
     pub fn try_unfold(self) -> BoxStream<'a, crate::Result<ReceivedToken>> {
-        let stream = futures_util::stream::try_unfold(self, |mut this| async move {
-            if this.conn.is_eof() {
-                match this.last_error {
-                    None => return Ok(None),
-                    Some(error) => return Err(error),
-                }
+        Box::pin(futures_util::stream::try_unfold(
+            self,
+            |mut this| async move {
+                let token = match this.conn.context().command_timeout() {
+                    Some(timeout) => match wait_for(timeout, this.next_token()).await {
+                        Some(result) => result?,
+                        None => {
+                            this.conn.mark_response_timed_out();
+                            return Err(crate::Error::Io {
+                            kind: std::io::ErrorKind::TimedOut,
+                            message: format!(
+                                "the server did not send the next part of the command result within {timeout:?}; the connection is now out of sync and must be dropped"
+                            ),
+                        });
+                        }
+                    },
+                    None => this.next_token().await?,
+                };
+                Ok(token.map(|token| (token, this)))
+            },
+        ))
+    }
+
+    async fn next_token(&mut self) -> crate::Result<Option<ReceivedToken>> {
+        if self.conn.is_eof() {
+            match self.last_error.take() {
+                None => return Ok(None),
+                Some(error) => return Err(error),
             }
+        }
 
-            let ty_byte = this.conn.read_u8().await?;
+        let ty_byte = self.conn.read_u8().await?;
 
-            let ty = TokenType::try_from(ty_byte)
-                .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
+        let ty = TokenType::try_from(ty_byte)
+            .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
 
-            let token = match ty {
-                TokenType::ReturnStatus => this.get_return_status().await?,
-                TokenType::ColMetaData => this.get_col_metadata().await?,
-                TokenType::AltMetaData => this.get_alt_col_metadata().await?,
-                TokenType::Row => this.get_row().await?,
-                TokenType::AltRow => this.get_alt_row().await?,
-                TokenType::NbcRow => this.get_nbc_row().await?,
-                TokenType::Done => this.get_done_value().await?,
-                TokenType::DoneProc => this.get_done_proc_value().await?,
-                TokenType::DoneInProc => this.get_done_in_proc_value().await?,
-                TokenType::ReturnValue => this.get_return_value().await?,
-                TokenType::Error => this.get_error().await?,
-                TokenType::Order => this.get_order().await?,
-                TokenType::ColInfo => this.get_col_info().await?,
-                TokenType::TabName => this.get_tab_name().await?,
-                TokenType::EnvChange => this.get_env_change().await?,
-                TokenType::Info => this.get_info().await?,
-                TokenType::LoginAck => this.get_login_ack().await?,
-                TokenType::Sspi => this.get_sspi().await?,
-                TokenType::SessionState => this.get_session_state().await?,
-                TokenType::FedAuthInfo => this.get_fed_auth_info().await?,
-                TokenType::FeatureExtAck => this.get_feature_ext_ack().await?,
-                // Defensive fallback for any token type without a dedicated
-                // handler. Currently every variant is handled, so this is
-                // unreachable, but it is kept as new token types are added.
-                #[allow(unreachable_patterns)]
-                _ => {
-                    return Err(Error::Protocol(
-                        format!("Token {:?} unimplemented!", ty).into(),
-                    ))
-                }
-            };
-
-            Ok(Some((token, this)))
-        });
-
-        Box::pin(stream)
+        let token = match ty {
+            TokenType::ReturnStatus => self.get_return_status().await?,
+            TokenType::ColMetaData => self.get_col_metadata().await?,
+            TokenType::AltMetaData => self.get_alt_col_metadata().await?,
+            TokenType::Row => self.get_row().await?,
+            TokenType::AltRow => self.get_alt_row().await?,
+            TokenType::NbcRow => self.get_nbc_row().await?,
+            TokenType::Done => self.get_done_value().await?,
+            TokenType::DoneProc => self.get_done_proc_value().await?,
+            TokenType::DoneInProc => self.get_done_in_proc_value().await?,
+            TokenType::ReturnValue => self.get_return_value().await?,
+            TokenType::Error => self.get_error().await?,
+            TokenType::Order => self.get_order().await?,
+            TokenType::ColInfo => self.get_col_info().await?,
+            TokenType::TabName => self.get_tab_name().await?,
+            TokenType::EnvChange => self.get_env_change().await?,
+            TokenType::Info => self.get_info().await?,
+            TokenType::LoginAck => self.get_login_ack().await?,
+            TokenType::Sspi => self.get_sspi().await?,
+            TokenType::SessionState => self.get_session_state().await?,
+            TokenType::FedAuthInfo => self.get_fed_auth_info().await?,
+            TokenType::FeatureExtAck => self.get_feature_ext_ack().await?,
+            // Defensive fallback for any token type without a dedicated
+            // handler. Currently every variant is handled, so this is
+            // unreachable, but it is kept as new token types are added.
+            #[allow(unreachable_patterns)]
+            _ => {
+                return Err(Error::Protocol(
+                    format!("Token {:?} unimplemented!", ty).into(),
+                ))
+            }
+        };
+        Ok(Some(token))
     }
 }

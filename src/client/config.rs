@@ -3,6 +3,7 @@ mod jdbc;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::AuthMethod;
 use crate::EncryptionLevel;
@@ -40,6 +41,8 @@ pub struct Config {
     pub(crate) auth: AuthMethod,
     pub(crate) readonly: bool,
     pub(crate) packet_size: Option<u32>,
+    pub(crate) handshake_timeout: Option<Duration>,
+    pub(crate) command_timeout: Option<Duration>,
     pub(crate) hostname_in_certificate: Option<String>,
     pub(crate) client_name: Option<String>,
     pub(crate) multi_subnet_failover: bool,
@@ -165,6 +168,8 @@ impl Default for Config {
             auth: AuthMethod::None,
             readonly: false,
             packet_size: None,
+            handshake_timeout: None,
+            command_timeout: None,
             hostname_in_certificate: None,
             client_name: None,
             multi_subnet_failover: false,
@@ -338,6 +343,31 @@ impl Config {
     /// Gets the configured packet size, if set.
     pub fn get_packet_size(&self) -> Option<u32> {
         self.packet_size
+    }
+
+    /// Sets the deadline for TDS prelogin, TLS negotiation, and login over the
+    /// connected transport. Defaults to `None` for an unbounded handshake.
+    pub fn handshake_timeout(&mut self, timeout: Option<Duration>) {
+        self.handshake_timeout = timeout;
+    }
+
+    /// Returns the configured handshake deadline.
+    pub fn get_handshake_timeout(&self) -> Option<Duration> {
+        self.handshake_timeout
+    }
+
+    /// Sets the deadline for waiting for the next server response token.
+    ///
+    /// Each delivered token starts a fresh wait. Defaults to `None` for
+    /// unbounded response reads. When a deadline expires, the connection
+    /// may have an unread response. Drop the client and open a new connection.
+    pub fn command_timeout(&mut self, timeout: Option<Duration>) {
+        self.command_timeout = timeout;
+    }
+
+    /// Returns the configured command response deadline.
+    pub fn get_command_timeout(&self) -> Option<Duration> {
+        self.command_timeout
     }
 
     /// Set the preferred encryption level.
@@ -676,6 +706,18 @@ pub struct ConfigBuilder {
 }
 
 impl ConfigBuilder {
+    /// Sets the TDS handshake deadline. See [`Config::handshake_timeout`].
+    pub fn handshake_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.inner.handshake_timeout(timeout);
+        self
+    }
+
+    /// Sets the response deadline. See [`Config::command_timeout`].
+    pub fn command_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.inner.command_timeout(timeout);
+        self
+    }
+
     /// A host or ip address to connect to.
     ///
     /// - Defaults to `localhost`.

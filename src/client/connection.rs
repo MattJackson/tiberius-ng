@@ -39,12 +39,27 @@ use sspi::{
 };
 #[cfg(all(unix, feature = "integrated-auth-gssapi"))]
 use std::ops::Deref;
-use std::{cmp, fmt::Debug, io, pin::Pin, task};
+use std::{cmp, fmt::Debug, future::Future, io, pin::Pin, task, time::Duration};
 use task::Poll;
 use tracing::{event, Level};
 #[cfg(all(windows, feature = "winauth"))]
 use winauth::{windows::NtlmSspiBuilder, NextBytes};
 use zeroize::{Zeroize, Zeroizing};
+
+/// Polls the operation first and starts the runtime-independent timer only
+/// when the operation blocks.
+pub(crate) async fn wait_for<F: Future>(timeout: Duration, work: F) -> Option<F::Output> {
+    let mut work = std::pin::pin!(work);
+    let mut delay = None;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        let timer = delay.get_or_insert_with(|| futures_timer::Delay::new(timeout));
+        Pin::new(timer).poll(cx).map(|()| None)
+    })
+    .await
+}
 
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
 /// can be used as a `Stream` to fetch [`Packet`]s from and to `send` packets
@@ -70,6 +85,7 @@ where
     /// the same connection fails cleanly instead of appending a second message
     /// after a half-sent one and silently desyncing the server.
     poisoned: bool,
+    response_timed_out: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Debug for Connection<S> {
@@ -89,6 +105,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// Note: `tcp_stream` is a connected stream, so some parts of the
     /// [`Config`] need to be handled outside of this method.
     pub(crate) async fn connect(config: Config, tcp_stream: S) -> crate::Result<Connection<S>> {
+        if let Some(timeout) = config.handshake_timeout {
+            wait_for(timeout, Self::establish(config, tcp_stream))
+                .await
+                .ok_or_else(|| crate::Error::Io {
+                    kind: io::ErrorKind::TimedOut,
+                    message: format!(
+                        "the connection handshake did not complete within {timeout:?}"
+                    ),
+                })?
+        } else {
+            Self::establish(config, tcp_stream).await
+        }
+    }
+
+    async fn establish(config: Config, tcp_stream: S) -> crate::Result<Connection<S>> {
         // A selected TLS provider must not be combined with a later switch to
         // an unverified or unencrypted session; refuse before any wire I/O.
         #[cfg(feature = "rustls-no-provider")]
@@ -96,6 +127,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             config.check_selected_tls_policy()?;
         }
 
+        let command_timeout = config.command_timeout;
         let context = {
             let mut context = Context::new();
             context.set_spn(config.get_host(), config.get_port());
@@ -138,6 +170,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             flushed: false,
             buf: BytesMut::new(),
             poisoned: false,
+            response_timed_out: false,
         };
 
         let fed_auth_required = matches!(config.auth, AuthMethod::AADToken(_));
@@ -169,6 +202,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             .await?;
 
         connection.flush_done().await?;
+        connection.context.set_command_timeout(command_timeout);
 
         Ok(connection)
     }
@@ -265,6 +299,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// have left a partial message on the wire. The connection cannot be safely
     /// reused in that state and should be dropped.
     fn ensure_not_poisoned(&self) -> crate::Result<()> {
+        if self.response_timed_out {
+            return Err(crate::Error::Protocol(
+                "connection is out of sync after a command timeout; open a new connection".into(),
+            ));
+        }
         if self.poisoned {
             return Err(crate::Error::Protocol(
                 "connection was left in an inconsistent state by a cancelled write and can no longer be used; open a new connection"
@@ -272,6 +311,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn mark_response_timed_out(&mut self) {
+        self.response_timed_out = true;
     }
 
     async fn send_sensitive_login(
@@ -350,6 +393,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// as a single end-of-message packet. Draining the acknowledgement leaves
     /// the connection clean and ready to be reused for further queries.
     pub(crate) async fn cancel_request(&mut self) -> crate::Result<TokenDone> {
+        self.ensure_not_poisoned()?;
         let id = self.context.next_packet_id();
         let header = PacketHeader::attention(id);
 
@@ -756,6 +800,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     flushed: false,
                     buf: BytesMut::new(),
                     poisoned: false,
+                    response_timed_out: false,
                 })
             }
         }
@@ -905,5 +950,124 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SqlReadBytes for Connection<S> {
     /// A mutable reference to the current execution context.
     fn context_mut(&mut self) -> &mut Context {
         &mut self.context
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use crate::Client;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+    const NORMAL: Duration = Duration::from_secs(2);
+    const SHORT: Duration = Duration::from_millis(15);
+
+    fn session() -> (Client<Compat<DuplexStream>>, DuplexStream) {
+        let (wire, peer) = duplex(4096);
+        let mut context = Context::new();
+        context.set_command_timeout(Some(NORMAL));
+        let connection = Connection {
+            transport: Framed::new(MaybeTlsStream::Raw(wire.compat_write()), PacketCodec),
+            flushed: true,
+            context,
+            buf: BytesMut::new(),
+            poisoned: false,
+            response_timed_out: false,
+        };
+        (Client { connection }, peer)
+    }
+
+    async fn respond(peer: &mut DuplexStream, payload: &[u8]) {
+        let size = u16::try_from(payload.len() + HEADER_BYTES)
+            .unwrap()
+            .to_be_bytes();
+        peer.write_all(&[4, 1, size[0], size[1], 0, 0, 1, 0])
+            .await
+            .unwrap();
+        peer.write_all(payload).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_drops_the_transport() {
+        let (wire, mut peer) = duplex(4096);
+        let config = Config::builder().handshake_timeout(Some(SHORT)).build();
+        let result = Client::connect(config, wire.compat_write()).await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::Io {
+                kind: io::ErrorKind::TimedOut,
+                ..
+            })
+        ));
+        tokio::time::timeout(NORMAL, peer.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the handshake transport must be dropped")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_timeout_rejects_further_use_and_restores_the_deadline() {
+        let (mut client, mut peer) = session();
+        let result = client
+            .execute_with_command_timeout("SELECT 1", &[], Some(SHORT))
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::Io {
+                kind: io::ErrorKind::TimedOut,
+                ..
+            })
+        ));
+        assert_eq!(client.get_command_timeout(), Some(NORMAL));
+        assert!(matches!(
+            client.execute("SELECT 2", &[]).await,
+            Err(crate::Error::Protocol(_))
+        ));
+        assert!(matches!(
+            client.cancel_query().await,
+            Err(crate::Error::Protocol(_))
+        ));
+        drop(client);
+        tokio::time::timeout(NORMAL, peer.read_to_end(&mut Vec::new()))
+            .await
+            .expect("dropping the client must close the transport")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_deadline_is_restored_after_a_server_error() {
+        let (mut client, mut peer) = session();
+        // ERROR token: code 50000, state 1, class 16, empty text fields, line 1.
+        respond(
+            &mut peer,
+            &[0xaa, 14, 0, 0x50, 0xc3, 0, 0, 1, 16, 0, 0, 0, 0, 1, 0, 0, 0],
+        )
+        .await;
+        let error = client
+            .execute_with_command_timeout("SELECT 1", &[], Some(NORMAL * 2))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(50000));
+        assert_eq!(client.get_command_timeout(), Some(NORMAL));
+    }
+
+    #[tokio::test]
+    async fn scoped_deadline_is_restored_on_completion_and_cancellation() {
+        let (mut client, mut peer) = session();
+        respond(&mut peer, &[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).await;
+        client
+            .execute_with_command_timeout("SELECT 1", &[], Some(NORMAL * 2))
+            .await
+            .unwrap();
+        assert_eq!(client.get_command_timeout(), Some(NORMAL));
+
+        let result = tokio::time::timeout(
+            SHORT,
+            client.execute_with_command_timeout("SELECT 2", &[], Some(NORMAL * 2)),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(client.get_command_timeout(), Some(NORMAL));
     }
 }
