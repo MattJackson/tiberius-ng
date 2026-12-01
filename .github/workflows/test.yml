@@ -87,8 +87,10 @@ jobs:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get install -y openssl libkrb5-dev libclang-dev
       - name: Check on MSRV
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
         # Unix sspi-rs requires Rust 1.93.
         run: cargo check --features chrono,time,tds80,sql-browser-tokio,sql-browser-smol,integrated-auth-gssapi,rust_decimal,bigdecimal,serde
 
