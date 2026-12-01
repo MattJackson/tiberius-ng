@@ -1,6 +1,7 @@
 use super::codec::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Context, that might be required to make sure we understand and are understood by the server
 #[derive(Debug)]
@@ -14,6 +15,7 @@ pub(crate) struct Context {
     /// COMPUTE clause id that the matching `ALTROW` rows refer back to.
     alt_metas: HashMap<u16, Arc<TokenAltMetaData<'static>>>,
     spn: Option<String>,
+    command_timeout: Option<Duration>,
 }
 
 impl Context {
@@ -26,7 +28,16 @@ impl Context {
             last_meta: None,
             alt_metas: HashMap::new(),
             spn: None,
+            command_timeout: None,
         }
+    }
+
+    pub(crate) fn command_timeout(&self) -> Option<Duration> {
+        self.command_timeout
+    }
+
+    pub(crate) fn set_command_timeout(&mut self, timeout: Option<Duration>) {
+        self.command_timeout = timeout;
     }
 
     pub fn next_packet_id(&mut self) -> u8 {

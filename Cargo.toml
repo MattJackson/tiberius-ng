@@ -77,7 +77,7 @@ winauth = { version = "0.0.5", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libgssapi = { version = "0.11", optional = true, default-features = false }
-sspi = { version = "0.18", optional = true }
+sspi = { version = "0.23.1", optional = true }
 libc = "0.2"
 
 [dependencies.async-native-tls]
@@ -102,6 +102,9 @@ default-features = false
 [dependencies.time]
 version = "0.3"
 optional = true
+
+[dependencies.futures-timer]
+version = "3"
 
 [dependencies.futures-util]
 version = "0.3"
@@ -240,6 +243,7 @@ vendored-openssl = ["opentls"]
 # Enables Windows-style SSPI/NTLM authentication (`AuthMethod::Windows`) on Unix
 # platforms without requiring Kerberos, via the pure-Rust `sspi` crate. On
 # Windows the same authentication is provided by the `winauth` feature.
+# On Unix, this feature requires Rust 1.93.
 sspi-rs = ["sspi"]
 # Optional serde Serialize/Deserialize impls for query result types
 # (Row, Column, ColumnData, Numeric, ColumnType and time/xml types).

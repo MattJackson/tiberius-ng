@@ -31,7 +31,7 @@ use codec::{
 use enumflags2::BitFlags;
 use futures_util::io::{AsyncRead, AsyncWrite};
 use futures_util::stream::TryStreamExt;
-use std::{borrow::Cow, fmt::Debug};
+use std::{borrow::Cow, fmt::Debug, time::Duration};
 
 /// `Client` is the main entry point to the SQL Server, providing query
 /// execution capabilities.
@@ -78,6 +78,20 @@ use std::{borrow::Cow, fmt::Debug};
 #[derive(Debug)]
 pub struct Client<S: AsyncRead + AsyncWrite + Unpin + Send> {
     pub(crate) connection: Connection<S>,
+}
+
+struct CommandTimeoutScope<'a, S: AsyncRead + AsyncWrite + Unpin + Send> {
+    client: &'a mut Client<S>,
+    previous: Option<Duration>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Drop for CommandTimeoutScope<'_, S> {
+    fn drop(&mut self) {
+        self.client
+            .connection
+            .context_mut()
+            .set_command_timeout(self.previous);
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
@@ -153,6 +167,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
             .await?;
 
         ExecuteResult::new(&mut self.connection).await
+    }
+
+    /// Returns the current command response deadline for this connection.
+    pub fn get_command_timeout(&self) -> Option<Duration> {
+        self.connection.context().command_timeout()
+    }
+
+    /// Executes a command with a temporary per-response deadline.
+    ///
+    /// The previous deadline is restored when the future completes or is
+    /// dropped. A response timeout still leaves the connection unusable.
+    /// Drop a timed-out client before opening or borrowing another connection.
+    pub async fn execute_with_command_timeout<'a>(
+        &mut self,
+        query: impl Into<Cow<'a, str>>,
+        params: &[&dyn ToSql],
+        timeout: Option<Duration>,
+    ) -> crate::Result<ExecuteResult> {
+        let previous = self.get_command_timeout();
+        self.connection.context_mut().set_command_timeout(timeout);
+        let scope = CommandTimeoutScope {
+            client: self,
+            previous,
+        };
+        scope.client.execute(query, params).await
     }
 
     /// Executes SQL statements in the SQL Server, returning resulting rows.
