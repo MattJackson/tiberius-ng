@@ -1,13 +1,12 @@
+use super::certs;
 use crate::{
-    client::{
-        config::{ClientCertSource, ClientCertificate, Config},
-        TrustConfig,
-    },
+    client::config::{ClientCertSource, ClientCertificate, Config, ExtraCa},
     error::{Error, IoErrorKind},
 };
 use futures_util::io::{AsyncRead, AsyncWrite};
 pub(crate) use opentls::async_io::{TlsConnector, TlsStream};
 use opentls::{Certificate, Identity};
+use secrecy::ExposeSecret;
 use std::fs;
 use tracing::{event, Level};
 
@@ -27,7 +26,8 @@ fn load_identity(cert: &ClientCertificate) -> crate::Result<Identity> {
                     path.to_string_lossy()
                 ),
             })?;
-            Ok(Identity::from_pkcs12(&buf, password)?)
+            // Expose the PKCS#12 password only for the decryption call itself.
+            Ok(Identity::from_pkcs12(&buf, password.expose_secret())?)
         }
         ClientCertSource::CertAndKey { .. } => Err(Error::Tls(
             "The vendored-openssl (opentls) backend does not support separate \
@@ -38,49 +38,10 @@ fn load_identity(cert: &ClientCertificate) -> crate::Result<Identity> {
     }
 }
 
-/// The Application-Layer Protocol Negotiation (ALPN) protocol identifier used
-/// by SQL Server to negotiate TDS 8.0 ("strict" encryption), as defined in
-/// [MS-TDS] 2.2.6.5 "Prelogin" / the TDS 8.0 addendum. A client that wishes to
-/// speak TDS 8.0 advertises this protocol in the TLS `ClientHello`.
-pub(crate) const TDS80_ALPN_PROTOCOL: &str = "tds/8.0";
-
-/// Whether the `opentls` (vendored OpenSSL) TLS backend is able to advertise
-/// ALPN protocols during the TLS handshake.
-///
-/// The `opentls` crate (v0.2.x) does not expose any way to set the ALPN
-/// protocol list on its `TlsConnector` (there is no equivalent of
-/// `openssl::ssl::SslConnectorBuilder::set_alpn_protos`, and the wrapped
-/// `SslConnector` is a private field with no accessor). As a result this
-/// backend cannot advertise the [`TDS80_ALPN_PROTOCOL`] identifier and cannot
-/// participate in TDS 8.0 strict-encryption ALPN negotiation.
-///
-/// The `native-tls` and `rustls` backends do not currently advertise ALPN
-/// either, but — unlike `opentls` — their underlying libraries expose the
-/// necessary API, so this constant is deliberately scoped to the `opentls`
-/// backend to document its specific limitation.
-pub(crate) const fn supports_alpn() -> bool {
-    false
-}
-
 pub(crate) async fn create_tls_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
     config: &Config,
     stream: S,
 ) -> crate::Result<TlsStream<S>> {
-    if !supports_alpn() {
-        // The `opentls` backend has no API to set the ALPN protocol list, so we
-        // cannot advertise `tds/8.0`. TDS 8.0 strict encryption relies on ALPN
-        // to select the protocol before the TDS PRELOGIN is exchanged; without
-        // it the connection silently falls back to the classic (pre-8.0) TLS
-        // negotiation. Surface this clearly instead of failing opaquely later.
-        event!(
-            Level::WARN,
-            "The `vendored-openssl` (opentls) TLS backend cannot advertise the \
-             `{TDS80_ALPN_PROTOCOL}` ALPN protocol; TDS 8.0 strict-encryption \
-             negotiation is unavailable. Use the `native-tls` or `rustls` \
-             backend if TDS 8.0 ALPN negotiation is required."
-        );
-    }
-
     let mut builder = TlsConnector::new();
 
     if matches!(config.encryption, crate::EncryptionLevel::Strict) {
@@ -98,45 +59,23 @@ pub(crate) async fn create_tls_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
         builder = builder.identity(load_identity(cert)?);
     }
 
-    match &config.trust {
-        TrustConfig::CaCertificateLocation(path) => {
-            if let Ok(buf) = fs::read(path) {
-                let cert = match path.extension() {
-                        Some(ext)
-                        if ext.to_ascii_lowercase() == "pem"
-                            || ext.to_ascii_lowercase() == "crt" =>
-                            {
-                                Some(Certificate::from_pem(&buf)?)
-                            }
-                        Some(ext) if ext.to_ascii_lowercase() == "der" => {
-                            Some(Certificate::from_der(&buf)?)
-                        }
-                        Some(_) | None => return Err(Error::Io {
-                            kind: IoErrorKind::InvalidInput,
-                            message: "Provided CA certificate with unsupported file-extension! Supported types are pem, crt and der.".to_string()}),
-                    };
-                if let Some(c) = cert {
-                    builder = builder.add_root_certificate(c);
-                }
-            } else {
-                return Err(Error::Io {
-                    kind: IoErrorKind::InvalidData,
-                    message: "Could not read provided CA certificate!".to_string(),
-                });
-            }
-        }
-        TrustConfig::TrustAll => {
-            event!(
-                Level::WARN,
-                "Trusting the server certificate without validation."
-            );
+    if config.trust.bypass {
+        event!(
+            Level::WARN,
+            "Trusting the server certificate without validation."
+        );
 
-            builder = builder.danger_accept_invalid_certs(true);
-            builder = builder.danger_accept_invalid_hostnames(true);
-            builder = builder.use_sni(false);
-        }
-        TrustConfig::Default => {
-            event!(Level::DEBUG, "Using default trust configuration.");
+        builder = builder.danger_accept_invalid_certs(true);
+        builder = builder.danger_accept_invalid_hostnames(true);
+        builder = builder.use_sni(false);
+    } else {
+        // The base trust anchors are the platform trust store, which opentls
+        // consults automatically (there is no `WebpkiRoots` source here — that
+        // variant only exists with the rustls backend). Layer every accumulated
+        // extra CA on top, loading ALL certificates from each multi-cert file or
+        // bundle via the shared, backend-agnostic loader.
+        for cert in load_extra_cas(&config.trust.extra_cas)? {
+            builder = builder.add_root_certificate(cert);
         }
     }
 
@@ -145,23 +84,86 @@ pub(crate) async fn create_tls_stream<S: AsyncRead + AsyncWrite + Unpin + Send>(
         .await?)
 }
 
+/// Load every accumulated extra CA into opentls `Certificate`s, loading ALL
+/// certificates from each multi-cert file/bundle and naming the offending source
+/// if any DER blob is not a valid certificate. Factored out of the async connect
+/// path so the load-and-name behaviour is unit-testable without a live server.
+fn load_extra_cas(extras: &[ExtraCa]) -> crate::Result<Vec<Certificate>> {
+    let mut out = Vec::new();
+    for extra in extras {
+        for cert in certs::trust_anchors(extra)? {
+            out.push(
+                Certificate::from_der(cert.as_ref())
+                    .map_err(|e| certs::invalid_cert_error(extra, e))?,
+            );
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{supports_alpn, TDS80_ALPN_PROTOCOL};
+    use super::*;
+    use std::path::PathBuf;
 
+    // Cross-backend loading: a multi-cert CA file/bundle must yield
+    // every certificate, and each must convert into an opentls `Certificate`.
     #[test]
-    fn tds80_alpn_identifier_is_stable() {
-        // The identifier is fixed by the TDS 8.0 specification and must not
-        // drift; SQL Server matches it byte-for-byte during ALPN negotiation.
-        assert_eq!(TDS80_ALPN_PROTOCOL, "tds/8.0");
+    fn multi_cert_ca_file_loads_all_certs() {
+        let ders = certs::trust_anchors(&ExtraCa::File(PathBuf::from(
+            "docker/certs/server-full.crt",
+        )))
+        .expect("multi-cert CA file loads");
+        assert!(ders.len() >= 2, "must not truncate a multi-cert file");
+        for der in &ders {
+            Certificate::from_der(der.as_ref()).expect("each DER cert converts for opentls");
+        }
     }
 
     #[test]
-    fn opentls_backend_cannot_advertise_alpn() {
-        // Documents (and guards against silent regressions of) the fact that
-        // the opentls backend has no ALPN API. If a future opentls release adds
-        // one and this backend is updated to use it, this assertion should be
-        // flipped together with the `supports_alpn` implementation.
-        assert!(!supports_alpn());
+    fn multi_cert_ca_bundle_loads_all_certs() {
+        let bytes = std::fs::read("docker/certs/server-full.crt").unwrap();
+        let ders = certs::trust_anchors(&ExtraCa::Bundle(bytes)).expect("multi-cert bundle loads");
+        assert!(ders.len() >= 2, "must not truncate a multi-cert bundle");
+        for der in &ders {
+            Certificate::from_der(der.as_ref()).expect("each DER cert converts for opentls");
+        }
+    }
+
+    #[test]
+    fn empty_ca_file_is_hard_error_naming_source() {
+        // A zero-cert CA never silently degrades to platform-only trust.
+        let mut path = std::env::temp_dir();
+        path.push(format!("tiberius_ot_zero_{}.pem", std::process::id()));
+        std::fs::write(&path, b"# no certs\n").unwrap();
+        let err = certs::trust_anchors(&ExtraCa::File(path.clone()));
+        std::fs::remove_file(&path).ok();
+        assert!(format!("{:?}", err.unwrap_err()).contains("contained no usable certificates"));
+    }
+
+    #[test]
+    fn invalid_der_extra_ca_names_source() {
+        // A DER blob that is not a valid certificate must fail the extra-CA load
+        // with a message naming the offending source (exercises the opentls
+        // `Certificate::from_der` + source-naming path, not just the loader).
+        // `Certificate` isn't `Debug`, so match instead of `unwrap_err`.
+        let err = match load_extra_cas(&[ExtraCa::Bundle(vec![0x30, 0x03, 0x02, 0x01, 0x7f])]) {
+            Ok(_) => panic!("an invalid DER extra CA must be a hard error"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("in-memory CA bundle") && msg.contains("contains an invalid certificate"),
+            "invalid DER must name the source, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn multi_cert_extra_cas_load_all_via_helper() {
+        // The helper loads every cert from a multi-cert file through the
+        // real connect-path code, converting each to an opentls Certificate.
+        let certs = load_extra_cas(&[ExtraCa::File(PathBuf::from("docker/certs/server-full.crt"))])
+            .expect("multi-cert file loads");
+        assert!(certs.len() >= 2, "must not truncate a multi-cert file");
     }
 }

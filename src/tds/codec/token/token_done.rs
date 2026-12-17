@@ -15,7 +15,7 @@ pub struct TokenDone {
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneStatus {
-    More = 1, // bit 0 (literal 1: `1 << 0` is shift-invariant)
+    More = 1 << 0,
     Error = 1 << 1,
     Inexact = 1 << 2,
     // reserved
@@ -43,7 +43,14 @@ impl TokenDone {
         let done_rows = match done_row_count_bytes {
             8 => src.read_u64_le().await?,
             4 => src.read_u32_le().await? as u64,
-            _ => unreachable!(),
+            // `done_row_count_bytes()` only ever yields 4 or 8, so this arm is
+            // currently unreachable. Return a protocol error rather than panic
+            // so a future/out-of-range width can never crash the decoder.
+            other => {
+                return Err(crate::Error::Protocol(
+                    format!("DONE token: unexpected row-count width {other} bytes").into(),
+                ))
+            }
         };
 
         Ok(TokenDone {
@@ -144,7 +151,7 @@ mod tests {
     #[tokio::test]
     async fn decode_reads_four_byte_rowcount_on_pre_2005_versions() {
         // Pre-2005 servers encode the DONE rowcount in 4 bytes; the decoder must
-        // pick the 4-byte arm from the negotiated version (kills "delete arm 4").
+        // pick the 4-byte arm from the negotiated version.
         use crate::sql_read_bytes::SqlReadBytes;
         use crate::tds::codec::login::FeatureLevel;
 

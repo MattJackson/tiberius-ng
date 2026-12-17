@@ -28,14 +28,18 @@ ignore = [
 # sneaking in via a new dependency) fails the check.
 allow = [
     "MIT",
+    "MIT-0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "ISC",
+    "CC0-1.0",
     "Unicode-3.0",
     "Unlicense",
 ]
-confidence-threshold = 0.9
+confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"

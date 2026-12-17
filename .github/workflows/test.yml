@@ -42,7 +42,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
       - name: Rustfmt
         run: cargo fmt --check
       - name: Clippy
@@ -53,6 +53,8 @@ jobs:
         run: cargo clippy --no-default-features --features=tds80,rustls -- -D warnings
       - name: Clippy (rustls-no-provider)
         run: cargo clippy --no-default-features --features=tds80,rustls-no-provider -- -D warnings
+      - name: Clippy (rustls-webpki-roots)
+        run: cargo clippy --no-default-features --features=tds80,rustls-webpki-roots -- -D warnings
 
   unit:
     name: unit tests (no server)
@@ -68,11 +70,15 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
       - name: Run library unit tests
         run: cargo test --lib --features all
       - name: Run library unit tests (rustls)
-        run: cargo test --lib --no-default-features --features=tds80,rustls
+        run: cargo test --lib --no-default-features --features=tds80,rustls,chrono,time
+      - name: Run library unit tests (rustls-no-provider)
+        run: cargo test --lib --no-default-features --features=tds80,rustls-no-provider
+      - name: Run library unit tests (rustls-webpki-roots)
+        run: cargo test --lib --no-default-features --features=tds80,rustls-webpki-roots,chrono,time
 
   msrv:
     name: MSRV (1.88)
@@ -87,7 +93,7 @@ jobs:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
       - name: Check on MSRV
         run: cargo check --features all
 
@@ -109,7 +115,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@cargo-semver-checks
       # The TLS backends (native-tls, rustls, vendored-openssl) are mutually
@@ -139,7 +145,7 @@ jobs:
       - name: Start SQL Server 2022
         run: DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml up -d mssql-2022
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
       - name: Wait for SQL Server
         run: |
           for _ in $(seq 1 45); do
@@ -194,7 +200,7 @@ jobs:
       - name: Start SQL Server ${{ matrix.database }}
         run: DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml up -d mssql-${{ matrix.database }}
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
       - name: Wait for SQL Server
         run: |
           for _ in $(seq 1 45); do
@@ -228,7 +234,7 @@ jobs:
       - name: Start SQL Server 2025
         run: DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml up -d mssql-2025
       - name: Install dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
       - name: Wait for SQL Server
         run: |
           for _ in $(seq 1 45); do

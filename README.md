@@ -60,7 +60,7 @@ The published crate is `tiberius-ng`; the library name stays `tiberius`:
 
 ```toml
 [dependencies]
-tiberius = { package = "tiberius-ng", version = "0.13" }
+tiberius = { package = "tiberius-ng", version = "0.14" }
 ```
 
 Your code imports it as usual — **no source changes**:
@@ -130,6 +130,7 @@ and `Config::from_jdbc_string(…)` are both supported, or build one fluently wi
 | `native-tls` | Encryption via the OS TLS stack (schannel / Secure Transport / OpenSSL) | ✅ |
 | `rustls` | Pure-Rust TLS via `rustls` (recommended on macOS/Apple) | |
 | `rustls-no-provider` | `rustls` without aws-lc-rs; bring your own provider (`Config::tls_crypto_provider` or the process default) | |
+| `rustls-webpki-roots` | Bundle Mozilla's root CA snapshot for `Config::trust_webpki_roots()` (implies `rustls`) | |
 | `vendored-openssl` | Statically-linked OpenSSL | |
 | `chrono` / `time` | Date-time values via `chrono` / the `time` crate | |
 | `rust_decimal` / `bigdecimal` | `numeric`/`decimal` via `Decimal` / `BigDecimal` | |
