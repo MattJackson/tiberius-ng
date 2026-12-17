@@ -30,7 +30,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Install system dependencies
-        run: sudo apt-get install -y openssl libkrb5-dev
+        run: sudo apt-get update && sudo apt-get install -y openssl libkrb5-dev
 
       - name: Start SQL Server
         run: DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml up -d mssql-2022

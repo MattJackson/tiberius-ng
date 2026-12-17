@@ -43,11 +43,24 @@ static DOT_CONN_STR: Lazy<String> = Lazy::new(|| CONN_STR.replace("localhost", "
 static APP_NAME_CONN_STR: Lazy<String> =
     Lazy::new(|| format!("{};Application Name=meow", *CONN_STR));
 
+// `encrypt=true` requires a TLS backend; without one it is a hard error
+// (see #305), so this connection string and the test using it are only built
+// when a TLS backend is compiled in.
+#[cfg(any(
+    feature = "rustls-no-provider",
+    feature = "native-tls",
+    feature = "vendored-openssl"
+))]
 static ENCRYPTED_CONN_STR: Lazy<String> = Lazy::new(|| format!("{};encrypt=true", *CONN_STR));
 
 static PLAIN_TEXT_CONN_STR: Lazy<String> =
     Lazy::new(|| format!("{};encrypt=DANGER_PLAINTEXT", *CONN_STR));
 
+#[cfg(any(
+    feature = "rustls-no-provider",
+    feature = "native-tls",
+    feature = "vendored-openssl"
+))]
 #[test_on_runtimes(connection_string = "ENCRYPTED_CONN_STR")]
 async fn connect_with_full_encryption<S>(mut conn: tiberius::Client<S>) -> Result<()>
 where
@@ -2752,6 +2765,140 @@ where
         row.get(1)
     );
     assert_eq!(Some("Первая антиалкогольная"), row.get(2));
+
+    Ok(())
+}
+
+#[test_on_runtimes]
+async fn legacy_codepages_query_round_trip<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    for (collation, expected, expected_bytes) in [
+        (
+            "SQL_Latin1_General_CP437_BIN",
+            "Café α\u{a0}",
+            b"Caf\x82 \xe0\xff".as_slice(),
+        ),
+        (
+            "SQL_1xCompat_CP850_CI_AS",
+            "Café ø\u{a0}",
+            b"Caf\x82 \x9b\xff".as_slice(),
+        ),
+    ] {
+        conn.simple_query(format!(
+            "CREATE TABLE #legacy_codepages (
+                single CHAR(1) COLLATE {collation},
+                multi VARCHAR(32) COLLATE {collation},
+                huge VARCHAR(MAX) COLLATE {collation},
+                legacy TEXT COLLATE {collation}
+            )"
+        ))
+        .await?
+        .into_results()
+        .await?;
+
+        let long_value = expected.repeat(2000);
+        conn.execute(
+            "INSERT INTO #legacy_codepages VALUES (@P1, @P2, @P3, @P4)",
+            &[&"é", &expected, &long_value, &expected],
+        )
+        .await?;
+
+        let row = conn
+            .simple_query(
+                "SELECT single, multi, huge, legacy, CAST(multi AS SQL_VARIANT),
+                        CONVERT(VARBINARY(32), multi)
+                 FROM #legacy_codepages",
+            )
+            .await?
+            .into_row()
+            .await?
+            .unwrap();
+
+        assert_eq!(row.get::<&str, _>(0), Some("é"));
+        assert_eq!(row.get::<&str, _>(1), Some(expected));
+        assert_eq!(row.get::<&str, _>(2), Some(long_value.as_str()));
+        assert_eq!(row.get::<&str, _>(3), Some(expected));
+        assert_eq!(row.get::<&str, _>(4), Some(expected));
+        assert_eq!(row.get::<&[u8], _>(5), Some(expected_bytes));
+
+        conn.simple_query("DROP TABLE #legacy_codepages")
+            .await?
+            .into_results()
+            .await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn lossy_codepage_config_reaches_decoder() -> Result<()> {
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+    let mut config = tiberius::Config::from_ado_string(&CONN_STR)?;
+    config.database("master");
+    let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
+    tcp.set_nodelay(true)?;
+    let mut admin = tiberius::Client::connect(config, tcp.compat_write()).await?;
+    let database = format!("tiberius_lossy_{}", Uuid::new_v4().simple());
+    admin
+        .simple_query(format!(
+            "CREATE DATABASE [{database}] COLLATE Chinese_PRC_CI_AS"
+        ))
+        .await?
+        .into_results()
+        .await?;
+
+    let outcomes: Result<_> = async {
+        let mut outcomes = Vec::new();
+        for lossy in [None, Some(false), Some(true)] {
+            let mut config = tiberius::Config::from_ado_string(&CONN_STR)?;
+            config.database(&database);
+            if let Some(lossy) = lossy {
+                config.lossy_codepage_decoding(lossy);
+            }
+            let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
+            tcp.set_nodelay(true)?;
+            let mut client = tiberius::Client::connect(config, tcp.compat_write()).await?;
+            let result = client
+                .simple_query(
+                    "SELECT CAST(0x61812062 AS VARCHAR(4)) AS malformed,
+                            CAST(0xFF AS VARCHAR(1)) AS lone_byte;
+                     SELECT CAST(0xD6D0CEC4 AS VARCHAR(4)) AS valid,
+                            CAST('next' AS VARCHAR(4)) AS following",
+                )
+                .await?
+                .into_results()
+                .await;
+            outcomes.push(result);
+        }
+        Ok(outcomes)
+    }
+    .await;
+
+    admin
+        .simple_query(format!(
+            "ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+             DROP DATABASE [{database}]"
+        ))
+        .await?
+        .into_results()
+        .await?;
+
+    let mut outcomes = outcomes?.into_iter();
+    for _ in 0..2 {
+        assert!(matches!(
+            outcomes.next().unwrap(),
+            Err(tiberius::error::Error::Encoding(_))
+        ));
+    }
+    let results = outcomes.next().unwrap()?;
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0][0].get::<&str, _>(0), Some("a\u{fffd} b"));
+    assert_eq!(results[0][0].get::<&str, _>(1), Some("\u{fffd}"));
+    assert_eq!(results[1][0].get::<&str, _>(0), Some("中文"));
+    assert_eq!(results[1][0].get::<&str, _>(1), Some("next"));
 
     Ok(())
 }

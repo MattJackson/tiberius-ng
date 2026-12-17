@@ -13,6 +13,10 @@ mod float;
 mod guid;
 mod image;
 mod int;
+#[cfg(test)]
+mod legacy_codepages;
+#[cfg(test)]
+mod lossy_codepage;
 mod money;
 mod plp;
 mod sql_variant;
@@ -92,7 +96,15 @@ fn datetime2_to_datetime(dt2: &DateTime2) -> crate::Result<DateTime> {
     // then to the 1/300-second fragments used by `datetime`, degrading the
     // sub-second precision in the process.
     let time = dt2.time();
-    let nanos = time.increments() as u128 * 10u128.pow(9 - time.scale() as u32);
+    // `Time::new` accepts any u8 scale, but a scale > 9 makes `9 - scale`
+    // underflow. Reject it rather than panic on hostile/garbage wire input.
+    let scale = time.scale();
+    if scale > 9 {
+        return Err(crate::Error::Protocol(
+            format!("invalid datetime2 scale {scale}, expected 0..=9").into(),
+        ));
+    }
+    let nanos = time.increments() as u128 * 10u128.pow(9 - scale as u32);
     let seconds_fragments = (nanos * 300 / 1_000_000_000) as u32;
 
     Ok(DateTime::new(days, seconds_fragments))
@@ -196,7 +208,11 @@ impl<'a> ColumnData<'a> {
                 VarLenType::Decimaln | VarLenType::Numericn => {
                     ColumnData::Numeric(Numeric::decode(src, *scale).await?)
                 }
-                _ => todo!(),
+                _ => {
+                    return Err(crate::Error::Protocol(
+                        format!("unexpected type {ty:?} for a precision/scale-typed column").into(),
+                    ))
+                }
             },
             TypeInfo::Xml { schema, size } => xml::decode(src, *size, schema.clone()).await?,
             TypeInfo::Udt(_) => udt::decode(src).await?,
@@ -377,10 +393,24 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                 if vlc.r#type() == VarLenType::Money =>
             {
                 if let Some(val) = opt {
-                    money::encode(dst, vlc.len(), val);
+                    money::encode(dst, vlc.len(), val)?;
                 } else {
                     dst.put_u8(0);
                 }
+            }
+            // A NOT-NULL `money` column arrives as `FixedLen(Money)` (8-byte) and
+            // a NOT-NULL `smallmoney` as `FixedLen(Money4)` (4-byte). These are
+            // FIXEDLENTYPEs: the row value is the raw fixed-width scaled bytes
+            // with NO length prefix (unlike the `MONEYN`/`VarLenSized` path
+            // above), matching `fixed_len::decode` and the sibling `FixedLen`
+            // arms (e.g. `Float8`, `Datetime`). A `None` here would mean a null
+            // into a NOT-NULL column, so — like the other `FixedLen` arms — only
+            // `Some` matches and a null falls through to the `BulkInput` error.
+            (ColumnData::F64(Some(val)), Some(TypeInfo::FixedLen(FixedLenType::Money))) => {
+                money::encode_fixed(dst, 8, val)?;
+            }
+            (ColumnData::F64(Some(val)), Some(TypeInfo::FixedLen(FixedLenType::Money4))) => {
+                money::encode_fixed(dst, 4, val)?;
             }
             (ColumnData::Guid(opt), Some(TypeInfo::VarLenSized(vlc)))
                 if vlc.r#type() == VarLenType::Guid =>
@@ -412,19 +442,12 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                     || vlc.r#type() == VarLenType::BigVarChar =>
             {
                 if let Some(str) = opt {
-                    let mut encoder = vlc.collation().as_ref().unwrap().encoding()?.new_encoder();
-                    let len = encoder
-                        .max_buffer_length_from_utf8_without_replacement(str.len())
-                        .unwrap();
-                    let mut bytes = Vec::with_capacity(len);
-                    let (res, _) = encoder.encode_from_utf8_to_vec_without_replacement(
-                        str.as_ref(),
-                        &mut bytes,
-                        true,
-                    );
-                    if let encoding_rs::EncoderResult::Unmappable(_) = res {
-                        return Err(crate::Error::Encoding("unrepresentable character".into()));
-                    }
+                    let collation = vlc.collation().ok_or_else(|| {
+                        crate::Error::Protocol("string column missing collation".into())
+                    })?;
+                    let bytes = collation.codec()?.encode(str.as_ref()).ok_or_else(|| {
+                        crate::Error::Encoding("unrepresentable character".into())
+                    })?;
 
                     if bytes.len() > vlc.len() {
                         return Err(crate::Error::BulkInput(
@@ -467,67 +490,46 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                 if vlc.r#type() == VarLenType::NVarchar || vlc.r#type() == VarLenType::NChar =>
             {
                 if let Some(str) = opt {
+                    // Encode the UTF-16LE payload into a local buffer and
+                    // validate its length *before* touching `dst`, so a
+                    // length-limit violation leaves `dst` unchanged instead of
+                    // leaving a corrupt half-written value behind (matching the
+                    // BigChar arm above, which validates a local buffer first).
+                    let mut payload = Vec::with_capacity(str.len() * 2);
+                    for chr in str.encode_utf16() {
+                        payload.put_u16_le(chr);
+                    }
+                    let length = payload.len();
+
+                    if length > vlc.len() {
+                        return Err(crate::Error::BulkInput(
+                            format!(
+                                "Encoded string length {} exceed column limit {}",
+                                length,
+                                vlc.len()
+                            )
+                            .into(),
+                        ));
+                    }
+
                     if vlc.len() < 0xffff {
-                        let len_pos = dst.len();
-                        dst.put_u16_le(0u16);
-
-                        for chr in str.encode_utf16() {
-                            dst.put_u16_le(chr);
-                        }
-
-                        let length = dst.len() - len_pos - 2;
-
-                        if length > vlc.len() {
-                            return Err(crate::Error::BulkInput(
-                                format!(
-                                    "Encoded string length {} exceed column limit {}",
-                                    length,
-                                    vlc.len()
-                                )
-                                .into(),
-                            ));
-                        }
-
-                        let dst: &mut [u8] = dst.borrow_mut();
-                        let mut dst = &mut dst[len_pos..];
                         dst.put_u16_le(length as u16);
+                        dst.extend_from_slice(&payload);
                     } else {
-                        // unknown size
-                        dst.put_u64_le(0xfffffffffffffffe);
-
                         assert!(
                             str.len() < 0xffffffff,
                             "if str longer than this, need to implement multiple blobs"
                         );
 
-                        let len_pos = dst.len();
-                        dst.put_u32_le(0u32);
-
-                        for chr in str.encode_utf16() {
-                            dst.put_u16_le(chr);
-                        }
-
-                        let length = dst.len() - len_pos - 4;
-
-                        if length > vlc.len() {
-                            return Err(crate::Error::BulkInput(
-                                format!(
-                                    "Encoded string length {} exceed column limit {}",
-                                    length,
-                                    vlc.len()
-                                )
-                                .into(),
-                            ));
-                        }
+                        // unknown size
+                        dst.put_u64_le(0xfffffffffffffffe);
+                        dst.put_u32_le(length as u32);
+                        dst.extend_from_slice(&payload);
 
                         if length > 0 {
                             // no next blob
                             dst.put_u32_le(0u32);
                         }
-
-                        let dst: &mut [u8] = dst.borrow_mut();
-                        let mut dst = &mut dst[len_pos..];
-                        dst.put_u32_le(length as u32);
                     }
                 } else if vlc.len() < 0xffff {
                     dst.put_u16_le(0xffff);
@@ -549,20 +551,12 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
 
                     if vlc.r#type() == VarLenType::Text {
                         // single-byte character data, encoded with the column collation
-                        let mut encoder =
-                            vlc.collation().as_ref().unwrap().encoding()?.new_encoder();
-                        let len = encoder
-                            .max_buffer_length_from_utf8_without_replacement(str.len())
-                            .unwrap();
-                        let mut bytes = Vec::with_capacity(len);
-                        let (res, _) = encoder.encode_from_utf8_to_vec_without_replacement(
-                            str.as_ref(),
-                            &mut bytes,
-                            true,
-                        );
-                        if let encoding_rs::EncoderResult::Unmappable(_) = res {
-                            return Err(crate::Error::Encoding("unrepresentable character".into()));
-                        }
+                        let collation = vlc.collation().ok_or_else(|| {
+                            crate::Error::Protocol("string column missing collation".into())
+                        })?;
+                        let bytes = collation.codec()?.encode(str.as_ref()).ok_or_else(|| {
+                            crate::Error::Encoding("unrepresentable character".into())
+                        })?;
 
                         dst.put_u32_le(bytes.len() as u32);
                         dst.extend_from_slice(bytes.as_slice());
@@ -841,10 +835,19 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                 if vlc.r#type() == VarLenType::Money =>
             {
                 if let Some(num) = opt {
-                    money::encode(dst, vlc.len(), f64::from(num));
+                    money::encode_numeric(dst, vlc.len(), &num)?;
                 } else {
                     dst.put_u8(0);
                 }
+            }
+            // NOT-NULL `money`/`smallmoney` supplied as a `Numeric`: encoded as
+            // the raw fixed-width bytes (no length prefix), same framing rationale
+            // as the `F64` `FixedLen` money arms above.
+            (ColumnData::Numeric(Some(num)), Some(TypeInfo::FixedLen(FixedLenType::Money))) => {
+                money::encode_numeric_fixed(dst, 8, &num)?;
+            }
+            (ColumnData::Numeric(Some(num)), Some(TypeInfo::FixedLen(FixedLenType::Money4))) => {
+                money::encode_numeric_fixed(dst, 4, &num)?;
             }
             (ColumnData::Numeric(opt), Some(TypeInfo::VarLenSizedPrecision { ty, scale, .. }))
                 if ty == &VarLenType::Numericn || ty == &VarLenType::Decimaln =>
@@ -857,26 +860,38 @@ impl<'a> Encode<BytesMutWithTypeInfo<'a>> for ColumnData<'a> {
                     let num = if target_scale == num.scale() {
                         num
                     } else if target_scale > num.scale() {
-                        // Scale up: multiply, checking for i128 overflow.
-                        let factor = 10i128.pow((target_scale - num.scale()) as u32);
-                        let value = num.value().checked_mul(factor).ok_or_else(|| {
-                            crate::Error::Conversion(
-                                "numeric value overflows when scaling to the column's scale".into(),
-                            )
-                        })?;
+                        // Scale up: multiply, checking for i128 overflow. Both the
+                        // exponent (10^delta) and the multiplication use server-
+                        // controlled scales, so both must be checked to avoid a
+                        // panic (debug) / silent wrap (release).
+                        let exp = (target_scale - num.scale()) as u32;
+                        let value = 10i128
+                            .checked_pow(exp)
+                            .and_then(|factor| num.value().checked_mul(factor))
+                            .ok_or_else(|| {
+                                crate::Error::Protocol("numeric rescale overflow".into())
+                            })?;
                         Numeric::new_with_scale(value, target_scale)
                     } else {
                         // Scale down: divide, rounding half away from zero
                         // (this loses precision beyond the column's scale).
-                        let factor = 10i128.pow((num.scale() - target_scale) as u32);
+                        let exp = (num.scale() - target_scale) as u32;
+                        let factor = 10i128.checked_pow(exp).ok_or_else(|| {
+                            crate::Error::Protocol("numeric rescale overflow".into())
+                        })?;
                         let half = factor / 2;
                         let v = num.value();
-                        let value = if v >= 0 {
-                            (v + half) / factor
+                        // `v` is a pub-constructible i128, so `v + half` /
+                        // `v - half` can overflow i128 (panic in debug / silent
+                        // wrap in release). Round half away from zero with
+                        // checked arithmetic.
+                        let rounded = if v >= 0 {
+                            v.checked_add(half)
                         } else {
-                            (v - half) / factor
-                        };
-                        Numeric::new_with_scale(value, target_scale)
+                            v.checked_sub(half)
+                        }
+                        .ok_or_else(|| crate::Error::Protocol("numeric rescale overflow".into()))?;
+                        Numeric::new_with_scale(rounded / factor, target_scale)
                     };
                     num.encode(&mut *dst)?;
                 } else {
@@ -948,7 +963,270 @@ mod tests {
     use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
     use crate::tds::Collation;
     use crate::{Error, VarLenContext};
-    use bytes::BytesMut;
+    use bytes::{BufMut, BytesMut};
+
+    // Decode a single column value straight off a raw TDS wire fragment.
+    // `lossy` toggles `Config::lossy_utf16_decoding` on the decode `Context`.
+    async fn decode_wire(
+        ty: VarLenType,
+        len: usize,
+        collation: Option<Collation>,
+        wire: &[u8],
+        lossy: bool,
+    ) -> crate::Result<ColumnData<'static>> {
+        let reader = &mut BytesMut::from(wire).into_sql_read_bytes();
+        reader.context_mut().set_lossy_utf16(lossy);
+        ColumnData::decode(
+            reader,
+            &TypeInfo::VarLenSized(VarLenContext::new(ty, len, collation)),
+        )
+        .await
+    }
+
+    // A fixed-size PLP value: a u16 little-endian byte-length prefix + payload.
+    fn short_string_wire(payload: &[u8]) -> BytesMut {
+        let mut wire = BytesMut::new();
+        wire.put_u16_le(payload.len() as u16);
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    // An NTEXT wire value: 1-byte text pointer + 8-byte timestamp + u32 byte
+    // length + payload.
+    fn ntext_wire(payload: &[u8]) -> BytesMut {
+        let mut wire = BytesMut::new();
+        wire.put_u8(1);
+        wire.put_u8(0);
+        wire.put_i32_le(0);
+        wire.put_u32_le(0);
+        wire.put_u32_le(payload.len() as u32);
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    fn decoded_string(value: ColumnData<'static>) -> Option<String> {
+        match value {
+            ColumnData::String(value) => value.map(Cow::into_owned),
+            other => panic!("expected string column data, got {other:?}"),
+        }
+    }
+
+    // A representative NVARCHAR/NCHAR collation (LCID + sort id) used by the
+    // wire-level string tests below.
+    fn utf16_collation() -> Collation {
+        Collation::new(13632521, 52)
+    }
+
+    // --- Lossy UTF-16 decoding (opt-in): lone surrogates -> U+FFFD ----------
+
+    #[tokio::test]
+    async fn nvarchar_replaces_lone_surrogates_when_lossy() {
+        for payload in [[0x00, 0xd8], [0x00, 0xdc]] {
+            let value = decode_wire(
+                VarLenType::NVarchar,
+                40,
+                Some(utf16_collation()),
+                &short_string_wire(&payload),
+                true,
+            )
+            .await
+            .expect("malformed UTF-16 row values must remain readable when lossy");
+
+            assert_eq!(decoded_string(value).as_deref(), Some("\u{fffd}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn nchar_replaces_lone_surrogates_when_lossy() {
+        for payload in [[0x00, 0xd8], [0x00, 0xdc]] {
+            let value = decode_wire(
+                VarLenType::NChar,
+                40,
+                Some(utf16_collation()),
+                &short_string_wire(&payload),
+                true,
+            )
+            .await
+            .expect("malformed UTF-16 row values must remain readable when lossy");
+
+            assert_eq!(decoded_string(value).as_deref(), Some("\u{fffd}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ntext_replaces_lone_surrogates_when_lossy() {
+        for payload in [[0x00, 0xd8], [0x00, 0xdc]] {
+            let value = decode_wire(VarLenType::NText, 0, None, &ntext_wire(&payload), true)
+                .await
+                .expect("malformed UTF-16 row values must remain readable when lossy");
+
+            assert_eq!(decoded_string(value).as_deref(), Some("\u{fffd}"));
+        }
+    }
+
+    // --- Strict is the default: lone surrogates -> error --------------------
+
+    #[tokio::test]
+    async fn nvarchar_rejects_lone_surrogates_by_default() {
+        for payload in [[0x00, 0xd8], [0x00, 0xdc]] {
+            let err = decode_wire(
+                VarLenType::NVarchar,
+                40,
+                Some(utf16_collation()),
+                &short_string_wire(&payload),
+                false,
+            )
+            .await
+            .expect_err("strict decoding must reject malformed UTF-16");
+
+            assert!(matches!(err, Error::Protocol(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn nchar_rejects_lone_surrogates_by_default() {
+        let err = decode_wire(
+            VarLenType::NChar,
+            40,
+            Some(utf16_collation()),
+            &short_string_wire(&[0x00, 0xd8]),
+            false,
+        )
+        .await
+        .expect_err("strict decoding must reject malformed UTF-16");
+
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn ntext_rejects_lone_surrogates_by_default() {
+        let err = decode_wire(
+            VarLenType::NText,
+            0,
+            None,
+            &ntext_wire(&[0x00, 0xd8]),
+            false,
+        )
+        .await
+        .expect_err("strict decoding must reject malformed UTF-16");
+
+        assert!(matches!(err, Error::Utf16));
+    }
+
+    // --- Valid Unicode decodes identically in both modes --------------------
+
+    #[tokio::test]
+    async fn unicode_row_values_preserve_valid_text_in_both_modes() {
+        // BMP text ("中文") and a value that needs a surrogate pair ("😀").
+        let cases: &[(&[u8], &str)] = &[
+            (&[0x2d, 0x4e, 0x87, 0x65], "中文"),
+            (&[0x3d, 0xd8, 0x00, 0xde], "😀"),
+        ];
+
+        for lossy in [false, true] {
+            for (payload, expected) in cases {
+                let nvarchar = decode_wire(
+                    VarLenType::NVarchar,
+                    40,
+                    Some(utf16_collation()),
+                    &short_string_wire(payload),
+                    lossy,
+                )
+                .await
+                .expect("valid UTF-16 must decode");
+                let ntext = decode_wire(VarLenType::NText, 0, None, &ntext_wire(payload), lossy)
+                    .await
+                    .expect("valid NTEXT UTF-16 must decode");
+
+                assert_eq!(decoded_string(nvarchar).as_deref(), Some(*expected));
+                assert_eq!(decoded_string(ntext).as_deref(), Some(*expected));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unicode_row_values_preserve_nulls_in_both_modes() {
+        for lossy in [false, true] {
+            let nvarchar = decode_wire(
+                VarLenType::NVarchar,
+                40,
+                Some(utf16_collation()),
+                &[0xff, 0xff],
+                lossy,
+            )
+            .await
+            .expect("NULL nvarchar must decode");
+            let ntext = decode_wire(VarLenType::NText, 0, None, &[0], lossy)
+                .await
+                .expect("NULL ntext must decode");
+
+            assert_eq!(decoded_string(nvarchar), None);
+            assert_eq!(decoded_string(ntext), None);
+        }
+    }
+
+    // --- Framing guards stay unconditional: odd length always errors --------
+
+    #[tokio::test]
+    async fn unicode_row_values_reject_odd_byte_lengths_in_both_modes() {
+        for lossy in [false, true] {
+            let nvarchar = decode_wire(
+                VarLenType::NVarchar,
+                40,
+                Some(utf16_collation()),
+                &short_string_wire(&[0x41, 0x00, 0x42]),
+                lossy,
+            )
+            .await
+            .expect_err("odd nvarchar length must be a protocol error");
+            let ntext = decode_wire(
+                VarLenType::NText,
+                0,
+                None,
+                &ntext_wire(&[0x41, 0x00, 0x42]),
+                lossy,
+            )
+            .await
+            .expect_err("odd ntext length must be a protocol error");
+
+            assert!(matches!(nvarchar, Error::Protocol(_)));
+            assert!(matches!(ntext, Error::Protocol(_)));
+        }
+    }
+
+    // --- Scope: varchar stays code-page, XML stays strict -------------------
+
+    #[tokio::test]
+    async fn bigvarchar_keeps_codepage_decoding_even_when_lossy() {
+        let value = decode_wire(
+            VarLenType::BigVarChar,
+            40,
+            Some(utf16_collation()),
+            &short_string_wire(b"plain varchar"),
+            true,
+        )
+        .await
+        .expect("varchar must keep using its codepage decoder");
+
+        assert_eq!(decoded_string(value).as_deref(), Some("plain varchar"));
+    }
+
+    #[tokio::test]
+    async fn xml_keeps_strict_utf16_decoding_even_when_lossy() {
+        let reader = &mut short_string_wire(&[0x00, 0xd8]).into_sql_read_bytes();
+        reader.context_mut().set_lossy_utf16(true);
+        let error = ColumnData::decode(
+            reader,
+            &TypeInfo::Xml {
+                schema: None,
+                size: 40,
+            },
+        )
+        .await
+        .expect_err("malformed XML must retain strict UTF-16 decoding");
+
+        assert!(matches!(error, Error::Protocol(_)));
+    }
 
     async fn test_round_trip(ti: TypeInfo, d: ColumnData<'_>) {
         let mut buf = BytesMut::new();
@@ -969,6 +1247,70 @@ mod tests {
             .read_u8()
             .await
             .expect_err("decode must consume entire buffer");
+    }
+
+    #[test]
+    fn numeric_rescale_down_does_not_overflow() {
+        // `Numeric::value()` is a pub-constructible i128. Rescaling `i128::MAX`
+        // down one scale adds `half` to it, which overflows i128 (panic in
+        // debug / silent wrap in release) unless done with checked arithmetic.
+        let ti = TypeInfo::VarLenSizedPrecision {
+            ty: VarLenType::Numericn,
+            size: 17,
+            precision: 38,
+            scale: 0,
+        };
+        let mut buf = BytesMut::new();
+        let mut buf_ti = BytesMutWithTypeInfo::new(&mut buf).with_type_info(&ti);
+        let data = ColumnData::Numeric(Some(Numeric::new_with_scale(i128::MAX, 1)));
+        let err = data
+            .encode(&mut buf_ti)
+            .expect_err("rescale overflow must error, not panic/wrap");
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[test]
+    fn bigchar_encode_missing_collation_errors() {
+        // A pub `VarLenContext::new(.., None)` can reach the ENCODE path (bulk /
+        // TVP). The BigChar/BigVarChar/Text arms must not `.unwrap()` a `None`
+        // collation; they must return a protocol error (mirroring the decode
+        // side).
+        for ty in [
+            VarLenType::BigChar,
+            VarLenType::BigVarChar,
+            VarLenType::Text,
+        ] {
+            let ti = TypeInfo::VarLenSized(VarLenContext::new(ty, 40, None));
+            let mut buf = BytesMut::new();
+            let mut buf_ti = BytesMutWithTypeInfo::new(&mut buf).with_type_info(&ti);
+            let data = ColumnData::String(Some("abc".into()));
+            let err = data
+                .encode(&mut buf_ti)
+                .expect_err("missing collation must error, not panic");
+            assert!(matches!(err, Error::Protocol(_)), "ty={ty:?}");
+        }
+    }
+
+    #[test]
+    fn nvarchar_overlong_leaves_dst_unchanged() {
+        // Column limit of 2 bytes; a 3-char string encodes to 6 UTF-16 bytes and
+        // must error. The pre-fix code wrote the payload into `dst` *before*
+        // checking the length, leaving corrupt bytes behind on error.
+        let ti = TypeInfo::VarLenSized(VarLenContext::new(VarLenType::NVarchar, 2, None));
+        let mut buf = BytesMut::new();
+        {
+            let mut buf_ti = BytesMutWithTypeInfo::new(&mut buf).with_type_info(&ti);
+            let data = ColumnData::String(Some("abc".into()));
+            let err = data
+                .encode(&mut buf_ti)
+                .expect_err("over-long nvarchar must error");
+            assert!(matches!(err, Error::BulkInput(_)));
+        }
+        assert!(
+            buf.is_empty(),
+            "dst must be left unchanged on error, got {} bytes",
+            buf.len()
+        );
     }
 
     #[test]
@@ -1707,6 +2049,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn f64_with_fixedlen_money() {
+        test_round_trip(
+            TypeInfo::FixedLen(FixedLenType::Money),
+            ColumnData::F64(Some(3.5)),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn f64_with_fixedlen_smallmoney() {
+        test_round_trip(
+            TypeInfo::FixedLen(FixedLenType::Money4),
+            ColumnData::F64(Some(3.5)),
+        )
+        .await;
+    }
+
     #[test]
     fn column_data_from_sql_clones_by_reference() {
         let value: ColumnData<'static> = ColumnData::I32(Some(42));
@@ -1758,6 +2118,14 @@ mod tests {
         // Dates earlier than 1900-01-01 cannot be represented by `datetime`.
         let dt2 = DateTime2::new(Date::new(0), Time::new(0, 7));
         assert!(datetime2_to_datetime(&dt2).is_err());
+
+        // A scale > 9 (invalid per MS-TDS) must return an error, not panic on
+        // the `9 - scale` underflow inside `10u128.pow(...)`.
+        let dt2 = DateTime2::new(Date::new(737_425), Time::new(0, 10));
+        assert!(matches!(
+            datetime2_to_datetime(&dt2),
+            Err(crate::Error::Protocol(_))
+        ));
     }
 
     // ----- helpers for the coverage tests below -----
@@ -1787,16 +2155,10 @@ mod tests {
         assert!(matches!(err, Error::BulkInput(_)), "got {:?}", err);
     }
 
-    // NOTE: the `ntext(max)` catch-all in type_name is only reached by a string
-    // longer than MAX_NVARCHAR_SIZE (>1 GiB); allocating that in a unit test is
-    // impractical (slow / OOM-prone in CI), so that single line is intentionally
-    // left uncovered.
-
     // ----- decode: line 199 (VarLenSizedPrecision non-numeric -> todo!()) -----
 
     #[tokio::test]
-    #[should_panic]
-    async fn decode_varlen_sized_precision_unsupported_panics() {
+    async fn decode_varlen_sized_precision_unsupported_errors() {
         let ti = TypeInfo::VarLenSizedPrecision {
             ty: VarLenType::Money,
             size: 8,
@@ -1805,7 +2167,10 @@ mod tests {
         };
         let buf = BytesMut::new();
         let reader = &mut buf.into_sql_read_bytes();
-        let _ = ColumnData::decode(reader, &ti).await;
+        let err = ColumnData::decode(reader, &ti)
+            .await
+            .expect_err("decode should error, not panic");
+        assert!(matches!(err, Error::Protocol(_)), "got {:?}", err);
     }
 
     // ----- decode: line 202 (Udt) -----
@@ -2088,6 +2453,42 @@ mod tests {
             nd,
             ColumnData::Numeric(Some(Numeric::new_with_scale(123, 2)))
         );
+    }
+
+    #[tokio::test]
+    async fn numeric_rescale_up_overflow_errors() {
+        // A server-controlled column scale far above the value's scale makes the
+        // rescale factor (10^delta) overflow i128. This must return a protocol
+        // error instead of panicking (debug) / silently wrapping (release).
+        let ti = TypeInfo::VarLenSizedPrecision {
+            ty: VarLenType::Numericn,
+            size: 17,
+            precision: 38,
+            scale: 39, // delta 39 from the value's scale 0 -> 10^39 overflows i128
+        };
+        let err = encode_with_ti(
+            &ti,
+            ColumnData::Numeric(Some(Numeric::new_with_scale(1, 0))),
+        )
+        .expect_err("overflowing rescale must error, not panic");
+        assert!(matches!(err, Error::Protocol(_)), "got {:?}", err);
+    }
+
+    #[tokio::test]
+    async fn numeric_rescale_up_large_value_overflow_errors() {
+        // In-range factor but the multiplication overflows i128.
+        let ti = TypeInfo::VarLenSizedPrecision {
+            ty: VarLenType::Numericn,
+            size: 17,
+            precision: 38,
+            scale: 30,
+        };
+        let err = encode_with_ti(
+            &ti,
+            ColumnData::Numeric(Some(Numeric::new_with_scale(i128::MAX / 2, 0))),
+        )
+        .expect_err("overflowing multiply must error, not panic");
+        assert!(matches!(err, Error::Protocol(_)), "got {:?}", err);
     }
 
     // ----- SQL_VARIANT encode (lines 897-898) -----

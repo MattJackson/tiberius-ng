@@ -2,21 +2,29 @@ use super::{ConfigString, ServerDefinition};
 use std::str::FromStr;
 
 pub(crate) struct AdoNetConfig {
-    dict: connection_string::AdoNetString,
+    dict: super::ado_parser::AdoNetString,
 }
 
 impl FromStr for AdoNetConfig {
     type Err = crate::error::Error;
 
     fn from_str(s: &str) -> crate::Result<Self> {
-        let dict = s.parse()?;
+        let dict = super::ado_parser::parse(s).map_err(|reason| {
+            super::hinted_conversion_error(
+                reason,
+                "wrap the value in single quotes (e.g. `password='p@ss;word'`), \
+                 double quotes, or braces (e.g. `password={p@ss;word}`), and \
+                 quote leading spaces too",
+                "Config::from_ado_string",
+            )
+        })?;
         Ok(Self { dict })
     }
 }
 
 impl ConfigString for AdoNetConfig {
     fn dict(&self) -> &std::collections::HashMap<String, String> {
-        &self.dict
+        self.dict.pairs()
     }
 
     fn server(&self) -> crate::Result<ServerDefinition> {
@@ -55,8 +63,9 @@ impl ConfigString for AdoNetConfig {
 
         match self
             .dict
+            .pairs()
             .get("server")
-            .or_else(|| self.dict.get("data source"))
+            .or_else(|| self.dict.pairs().get("data source"))
         {
             Some(value) if value.starts_with("tcp:") => {
                 parse_server(value[4..].split(',').collect())
@@ -444,6 +453,262 @@ mod tests {
     }
 
     #[test]
+    fn parsing_password_special_characters() -> crate::Result<()> {
+        // (value as written in the connection string, exact parsed password).
+        // The user and password must both round-trip exactly.
+        let cases: &[(&str, &str)] = &[
+            // Single quotes: the most general escape; any ASCII char except a
+            // literal single quote can appear verbatim.
+            ("'a;b'", "a;b"),
+            ("'a=b'", "a=b"),
+            ("'a{b'", "a{b"),
+            ("'a}b'", "a}b"),
+            ("'a b'", "a b"),
+            ("'a$b'", "a$b"),
+            ("'a@b'", "a@b"),
+            ("'a!b'", "a!b"),
+            ("'a#b'", "a#b"),
+            ("'a%b'", "a%b"),
+            ("'a&b'", "a&b"),
+            ("'a,b'", "a,b"),
+            ("'a\"b'", "a\"b"), // a double quote inside single quotes
+            ("'p@ss;w{}rd=42'", "p@ss;w{}rd=42"),
+            // Double quotes: same idea, and lets a single quote appear.
+            ("\"a'b\"", "a'b"),
+            ("\"a;b=c\"", "a;b=c"),
+            // Braces (`{...}`): handy for `;` and `=`, but cannot hold a `}`.
+            ("{a;b}", "a;b"),
+            ("{a=b}", "a=b"),
+            ("{a$b}", "a$b"),
+            // Unquoted: non-structural characters pass through untouched.
+            ("a$b", "a$b"),
+            ("a@b", "a@b"),
+            ("a!b", "a!b"),
+            ("a#b", "a#b"),
+            ("a%b", "a%b"),
+            ("a&b", "a&b"),
+            ("a,b", "a,b"),
+            // A bare `}` is not structural: it passes through unquoted.
+            ("a}b", "a}b"),
+            // Percent-encoding is NOT decoded: `%24` stays literal, it does
+            // not become `$`.
+            ("a%24b", "a%24b"),
+            // An empty password is accepted by the ADO parser.
+            ("", ""),
+        ];
+
+        for (value, expected) in cases {
+            let s = format!("User Id=sa;Password={value};");
+            let ado: AdoNetConfig = s.parse()?;
+            assert_eq!(
+                AuthMethod::sql_server("sa", *expected),
+                ado.authentication()?,
+                "value `{value}` should parse to password `{expected}`"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn parsing_password_whitespace_quirks() -> crate::Result<()> {
+        // Quoting preserves surrounding whitespace (matching ADO.NET): both a
+        // leading and a trailing space inside quotes survive.
+        let ado: AdoNetConfig = "User Id=sa;Password='a '".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", "a "), ado.authentication()?);
+
+        let ado: AdoNetConfig = "User Id=sa;Password=' a'".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", " a"), ado.authentication()?);
+
+        // An unquoted value is trimmed on both sides.
+        let ado: AdoNetConfig = "User Id=sa;Password=  a  ".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", "a"), ado.authentication()?);
+
+        // Internal tabs survive.
+        let ado: AdoNetConfig = "User Id=sa;Password='a\tb'".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", "a\tb"), ado.authentication()?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn parsing_password_brace_cannot_hold_close_brace() -> crate::Result<()> {
+        // A `{…}` value closes at the first `}` and cannot contain one: any
+        // characters after that `}` are a syntax error rather than being
+        // silently folded into the value.
+        assert!("User Id=sa;Password={a}b}".parse::<AdoNetConfig>().is_err());
+
+        // Use single or double quotes for passwords that contain `}`.
+        let ado: AdoNetConfig = "User Id=sa;Password='a}b}'".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", "a}b}"), ado.authentication()?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn parsing_password_non_ascii_is_rejected() {
+        // The ADO parser only accepts ASCII; non-ASCII passwords must use the
+        // programmatic `Config` API instead.
+        assert!("User Id=sa;Password=café".parse::<AdoNetConfig>().is_err());
+        assert!("User Id=sa;Password='café'"
+            .parse::<AdoNetConfig>()
+            .is_err());
+    }
+
+    // Every printable-ASCII special character must be usable in a password
+    // through single quotes and through double quotes, round-tripping exactly.
+    // The enclosing quote is embedded by doubling it.
+    #[test]
+    fn parsing_password_every_special_char_via_quotes() -> crate::Result<()> {
+        const SPECIALS: &str = "!@#$%^&*()-_+=[]{}|\\:;\"'<>,.?/~` ";
+        for c in SPECIALS.chars() {
+            let expected = format!("Pa{c}ss1");
+
+            // Single quotes: a literal `'` is written as `''`.
+            let inner = if c == '\'' {
+                "Pa''ss1".to_string()
+            } else {
+                format!("Pa{c}ss1")
+            };
+            let s = format!("User Id=sa;Password='{inner}'");
+            let ado: AdoNetConfig = s
+                .parse()
+                .unwrap_or_else(|e| panic!("char {c:?} single-quoted failed: {e}"));
+            assert_eq!(
+                AuthMethod::sql_server("sa", expected.as_str()),
+                ado.authentication()?,
+                "char {c:?} single-quoted"
+            );
+
+            // Double quotes: a literal `"` is written as `""`.
+            let inner = if c == '"' {
+                "Pa\"\"ss1".to_string()
+            } else {
+                format!("Pa{c}ss1")
+            };
+            let s = format!("User Id=sa;Password=\"{inner}\"");
+            let ado: AdoNetConfig = s
+                .parse()
+                .unwrap_or_else(|e| panic!("char {c:?} double-quoted failed: {e}"));
+            assert_eq!(
+                AuthMethod::sql_server("sa", expected.as_str()),
+                ado.authentication()?,
+                "char {c:?} double-quoted"
+            );
+        }
+
+        Ok(())
+    }
+
+    // A doubled enclosing quote embeds that quote character.
+    #[test]
+    fn parsing_password_doubled_quotes_embed_the_quote() -> crate::Result<()> {
+        let ado: AdoNetConfig = "User Id=sa;Password='a''b'".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", "a'b"), ado.authentication()?);
+
+        let ado: AdoNetConfig = "User Id=sa;Password=\"a\"\"b\"".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", "a\"b"), ado.authentication()?);
+
+        Ok(())
+    }
+
+    // An unquoted value may contain `=` — each pair splits on the first `=` —
+    // so a base64/generated password with `=` padding parses (issue #313).
+    #[test]
+    fn issue_313_unquoted_equals_in_password_parses() -> crate::Result<()> {
+        let cases: &[(&str, &str)] = &[
+            ("Zm9vYmFy==", "Zm9vYmFy=="), // base64 with `==` padding (the report)
+            ("aGVsbG8=", "aGVsbG8="),     // base64 with a single `=` pad
+            ("Pa=ss1", "Pa=ss1"),
+            ("a=b=c", "a=b=c"),
+        ];
+        for (raw, expected) in cases {
+            let s =
+                format!("Server=tcp:host.example.com,1433;Database=DB;User Id=sa;Password={raw}");
+            let ado: AdoNetConfig = s
+                .parse()
+                .unwrap_or_else(|e| panic!("unquoted `{raw}` should parse: {e}"));
+            assert_eq!(
+                AuthMethod::sql_server("sa", *expected),
+                ado.authentication()?,
+                "unquoted `{raw}`"
+            );
+        }
+
+        Ok(())
+    }
+
+    // `==` in the key position is a literal `=`; the pair still splits on the
+    // first *single* `=`.
+    #[test]
+    fn parsing_key_double_equals_is_literal() -> crate::Result<()> {
+        let ado: AdoNetConfig = "User Id=sa;Password=p".parse()?;
+        assert_eq!(AuthMethod::sql_server("sa", "p"), ado.authentication()?);
+        // A hypothetical key containing `=` round-trips via `==`.
+        let cfg: AdoNetConfig = "a==b=c".parse()?;
+        assert_eq!(cfg.dict.pairs().get("a=b").map(String::as_str), Some("c"));
+
+        Ok(())
+    }
+
+    // Characters that remain genuinely ambiguous unquoted must still error and
+    // point the caller at quoting — never silently mis-parse.
+    #[test]
+    fn parsing_password_ambiguous_unquoted_chars_error() {
+        // `;` is the separator; `Password=a;b` is read as a pair `a` then a
+        // second pair `b` with no `=`.
+        assert!("User Id=sa;Password=a;b".parse::<AdoNetConfig>().is_err());
+        // A value that *starts* with a quote/brace but is not closed is an error.
+        assert!("User Id=sa;Password='ab".parse::<AdoNetConfig>().is_err());
+        assert!("User Id=sa;Password=\"ab".parse::<AdoNetConfig>().is_err());
+        assert!("User Id=sa;Password={ab".parse::<AdoNetConfig>().is_err());
+    }
+
+    #[test]
+    fn unquoted_special_char_password_error_has_hint() {
+        // An unquoted `;` in a password breaks parsing. The error must guide
+        // the user toward quoting or the programmatic API while preserving the
+        // underlying parser message.
+        let err = "User Id=sa;Password=a;b"
+            .parse::<AdoNetConfig>()
+            .err()
+            .unwrap();
+        let msg = err.to_string();
+        // Underlying terse parser message is preserved (not replaced).
+        assert!(msg.contains("must be joined"), "message was: {msg}");
+        // Hint mentions the ADO quoting styles and the programmatic API.
+        assert!(msg.contains("single quotes"), "message was: {msg}");
+        assert!(msg.contains("braces"), "message was: {msg}");
+        assert!(
+            msg.contains("Config::from_ado_string"),
+            "message was: {msg}"
+        );
+        // The `Conversion error:` prefix must not be doubled.
+        assert!(
+            !msg.contains("Conversion error: Conversion error:"),
+            "message was: {msg}"
+        );
+    }
+
+    #[test]
+    fn unclosed_quote_and_brace_errors_have_hint() {
+        // Unclosed quote/brace are quoting mistakes; the hint should attach.
+        for input in [
+            "User Id=sa;Password='abc",  // unclosed single quote
+            "User Id=sa;Password=\"abc", // unclosed double quote
+            "User Id=sa;Password={abc",  // unclosed brace
+        ] {
+            let err = input.parse::<AdoNetConfig>().err().unwrap();
+            let msg = err.to_string();
+            assert!(msg.contains("must be quoted"), "message was: {msg}");
+            assert!(
+                !msg.contains("Conversion error: Conversion error:"),
+                "message was: {msg}"
+            );
+        }
+    }
+
+    #[test]
     #[cfg(any(
         feature = "rustls-no-provider",
         feature = "native-tls",
@@ -510,6 +775,101 @@ mod tests {
         let ado: AdoNetConfig = test_str.parse()?;
 
         assert_eq!(EncryptionLevel::Strict, ado.encrypt()?);
+
+        Ok(())
+    }
+
+    // No-TLS build: an explicit encryption request must error (not silently
+    // downgrade to plaintext, #305); opting out and an omitted keyword stay
+    // `NotSupported`.
+
+    #[test]
+    #[cfg(not(any(
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    )))]
+    fn encryption_parsing_on_errors_without_tls_backend() -> crate::Result<()> {
+        for test_str in ["encrypt=true", "encrypt=yes"] {
+            let ado: AdoNetConfig = test_str.parse()?;
+            let err = ado.encrypt().unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Tls(_)),
+                "expected Error::Tls for {test_str}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("without a TLS backend"), "message was: {msg}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(any(
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    )))]
+    fn encryption_parsing_strict_errors_without_tls_backend() {
+        let ado: AdoNetConfig = "encrypt=strict".parse().unwrap();
+        let err = ado.encrypt().unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Tls(_)),
+            "expected Error::Tls, got {err:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(not(any(
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    )))]
+    fn encryption_parsing_mandatory_errors_without_tls_backend() {
+        // `mandatory` is not an accepted token in either build; the with-TLS
+        // parser rejects it as a bad boolean, so the no-TLS branch mirrors that
+        // (still an error, just not the TLS-missing one).
+        let ado: AdoNetConfig = "encrypt=mandatory".parse().unwrap();
+        assert!(ado.encrypt().is_err());
+    }
+
+    #[test]
+    #[cfg(not(any(
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    )))]
+    fn encryption_parsing_off_ok_without_tls_backend() -> crate::Result<()> {
+        for test_str in ["encrypt=false", "encrypt=no"] {
+            let ado: AdoNetConfig = test_str.parse()?;
+            assert_eq!(crate::EncryptionLevel::NotSupported, ado.encrypt()?);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(any(
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    )))]
+    fn encryption_parsing_plaintext_ok_without_tls_backend() -> crate::Result<()> {
+        let ado: AdoNetConfig = "encrypt=DANGER_PLAINTEXT".parse()?;
+        assert_eq!(crate::EncryptionLevel::NotSupported, ado.encrypt()?);
+
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(any(
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    )))]
+    fn encryption_parsing_missing_ok_without_tls_backend() -> crate::Result<()> {
+        let ado: AdoNetConfig = "".parse()?;
+        assert_eq!(crate::EncryptionLevel::NotSupported, ado.encrypt()?);
 
         Ok(())
     }

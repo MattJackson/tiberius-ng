@@ -13,6 +13,92 @@ version 0.12.3 reflect the history of the upstream project prior to the fork.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-17
+
+Full synchronization with upstream `tiberius` (`0.13.0` + post-`0.13.0` fixes)
+while preserving all `tiberius-ng` features including per-connection rustls
+crypto provider selection (`Config::tls_crypto_provider` and
+`rustls-no-provider`).
+
+### Breaking
+
+- **Credentials stored as `secrecy::SecretString`.** SQL Server and Windows
+  passwords, the AAD bearer token, and PKCS#12 bundle passwords are now stored
+  as `secrecy::SecretString` instead of `zeroize::Zeroizing<String>`. They
+  remain zeroized on drop and redacted in `Debug` (now `SecretBox<str>([REDACTED])`).
+  `AuthMethod::AADToken` now wraps `SecretString`; callers constructing auth via
+  `AuthMethod::aad_token` / `sql_server` / `windows` are unaffected, while code
+  pattern-matching `AuthMethod::AADToken` directly must use
+  `secrecy::ExposeSecret::expose_secret`.
+- **Bounded default timeouts.** `Config::handshake_timeout` now defaults to 15s
+  and `Config::command_timeout` defaults to 30s (matching ADO.NET defaults),
+  replacing the previous unbounded waits. Pass `None` to either setter to wait
+  indefinitely.
+- **Additive CA trust configuration.** Repeated `Config::trust_cert_ca` calls
+  now accumulate instead of replacing the previous path, and any CA file or
+  in-memory bundle yielding zero usable certificates is a hard error on every
+  TLS backend.
+- **`BaseMetaDataColumn::table_name` field.** Added `pub table_name: Option<String>`
+  on `BaseMetaDataColumn` for `text`/`ntext`/`image` bulk-load COLMETADATA
+  encoding.
+- **`ColumnFlag` bit positions.** Corrected `Computed` (`1 << 5`),
+  `FixedLenClrType` (`1 << 8`), `SparseColumnSet` (`1 << 10`), and `Encrypted`
+  (`1 << 11`) to match MS-TDS §2.2.7.4.
+
+### Added
+
+- **Unified TLS trust configuration**:
+  - `Config::trust_cert_ca_bundle(bytes)` (and `ConfigBuilder` mirror) accepts
+    in-memory PEM (single or multi-cert) or DER CA bundles across all three TLS
+    backends.
+  - `Config::trust_webpki_roots()` (and `ConfigBuilder` mirror) behind the new
+    `rustls-webpki-roots` feature validates against Mozilla's compiled-in root
+    store.
+  - `Config::trust_cert_ca(path)` now accepts multi-certificate PEM files across
+    all three TLS backends (`rustls`, `native-tls`, `vendored-openssl`).
+  - `rustls` backend now honors a process-installed `CryptoProvider` (falling
+    back to `aws-lc-rs` under `rustls`, or erroring under `rustls-no-provider`),
+    negotiates rustls' default protocol versions (TLS 1.2 + TLS 1.3) when no
+    explicit versions are chosen, and surfaces actionable diagnostics for
+    certificate-validation failures (including `UnsupportedCertVersion`).
+- **Timeouts**: `Config::handshake_timeout` and `Config::command_timeout` (plus
+  getters and `ConfigBuilder` mirrors), backed by a runtime-agnostic timer.
+- **Bulk-copy options & order hints**: `Client::bulk_insert_with_options`,
+  `SqlBulkCopyOption`, `SqlBulkCopyOptions`, `SortOrder`, and `ColumnOrderHint`.
+- **In-house ADO.NET connection-string parser**: handles values containing `=`
+  (such as base64 passwords), `'…'` / `"…"` quoting with doubled quotes, and
+  `{…}` brace quoting, plus actionable quoting hints on parse failures.
+- **Legacy code pages & lossy decoding**:
+  - Full CP437 and CP850 legacy code-page decoding.
+  - Opt-in `Config::lossy_utf16_decoding` and `Config::lossy_codepage_decoding`
+    (with getters and `ConfigBuilder` mirrors).
+- **Test helper**: `Row::builder()` / `RowBuilder` for constructing `Row` values
+  in unit tests.
+- **`Command` / TVP getters**: `SqlTableData::rows()`, `SqlTableData::db_type()`,
+  and `SqlTableDataRow::columns()`.
+- **`#[derive(TableValueRow)]` (`tiberius-ng-macros` 0.2.0)**: supports owned
+  non-`Copy` column fields (`String`, `Vec<u8>`, `XmlData`) via `.clone()` and
+  emits spanned compile errors for malformed `#[colname]` attributes.
+
+### Fixed
+
+- **Bulk insert correctness & safety**: declare column collations in
+  `INSERT BULK` (`sp_tablecollations_100`/`90`), emit `TableName` for
+  `text`/`ntext`/`image` columns, encode `Numeric` -> `money`/`smallmoney`
+  without `f64` precision loss, reject non-finite/out-of-range money values,
+  roll back partial rows on mid-stream encoding failure, validate table and
+  column identifiers, escape `]` in bracketed names, and treat
+  `usUpdateable=unknown` as writeable.
+- **Codec, protocol & security hardening**: reject malformed wire values and
+  out-of-range date/time offsets instead of panicking or corrupting, length-bound
+  the token stream, read packet-spanning values in bulk, reserve LOGIN7 and
+  federated-auth buffers up front so secrets are never left in freed heap,
+  reject encryption requests in no-TLS builds, fix `QueryStream::into_results`
+  not to drop the first stream item, and match exact column names before the
+  `r#` raw-identifier fallback.
+- **rustls-webpki floor pin**: pin `rustls-webpki >= 0.103.13` under the rustls
+  features to guard against `RUSTSEC-2026-0104`.
+
 ## [0.13.2] - 2026-11-25
 
 ### Added

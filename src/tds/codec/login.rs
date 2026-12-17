@@ -3,6 +3,7 @@ use byteorder::{LittleEndian, WriteBytesExt};
 use bytes::BytesMut;
 use enumflags2::{bitflags, BitFlags};
 use io::{Cursor, Write};
+use secrecy::{ExposeSecret, SecretString};
 use std::fmt::Debug;
 use std::{borrow::Cow, io};
 use zeroize::{Zeroize, Zeroizing};
@@ -39,7 +40,7 @@ impl FeatureLevel {
 pub enum OptionFlag1 {
     /// The byte order used by client for numeric and datetime data types.
     /// (default: little-endian)
-    BigEndian = 1, // bit 0 (literal 1: `1 << 0` is shift-invariant)
+    BigEndian = 1 << 0,
     /// The character set used on the client. (default: ASCII)
     CharsetEBDDIC = 1 << 1,
     /// Use VAX floating point representation. (default: IEEE 754)
@@ -68,7 +69,7 @@ pub enum OptionFlag1 {
 pub enum OptionFlag2 {
     /// Set if the change to initial language needs to succeed if the connect is
     /// to succeed.
-    InitLangFatal = 1, // bit 0 (literal 1: `1 << 0` is shift-invariant)
+    InitLangFatal = 1 << 0,
     /// Set if the client is the ODBC driver. This causes the server to set
     /// `ANSI_DEFAULTS=ON`, `CURSOR_CLOSE_ON_COMMIT`, `IMPLICIT_TRANSACTIONS=OFF`,
     /// `TEXTSIZE=0x7FFFFFFF` (2GB) (TDS 7.2 and earlier) `TEXTSIZE` to infinite
@@ -93,7 +94,7 @@ pub enum OptionFlag2 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionFlag3 {
     /// Request to change login's password.
-    RequestChangePassword = 1, // bit 0 (literal 1: `1 << 0` is shift-invariant)
+    RequestChangePassword = 1 << 0,
     /// XML data type instances are returned as binary XML.
     BinaryXML = 1 << 1,
     /// Client is requesting separate process to be spawned as user instance.
@@ -112,7 +113,7 @@ pub enum OptionFlag3 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginTypeFlag {
     /// Use T-SQL syntax.
-    UseTSQL = 1, // bit 0 (literal 1: `1 << 0` is shift-invariant)
+    UseTSQL = 1 << 0,
     /// Set if the client is the OLEDB driver. This causes the server to set
     /// ANSI_DEFAULTS to ON, CURSOR_CLOSE_ON_COMMIT and IMPLICIT_TRANSACTIONS to
     /// OFF, TEXTSIZE to 0x7FFFFFFF (2GB) (TDS 7.2 and earlier), TEXTSIZE to
@@ -131,21 +132,35 @@ pub(crate) const FED_AUTH_LIBRARYSECURITYTOKEN: u8 = 0x01;
 
 /// https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/773a62b6-ee89-4c02-9e5e-344882630aac
 #[derive(Clone, Default)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
-struct FedAuthExt<'a> {
+struct FedAuthExt {
     fed_auth_echo: bool,
-    fed_auth_token: Cow<'a, str>,
+    fed_auth_token: SecretString,
     nonce: Option<[u8; 32]>,
 }
 
-// Manual Debug so the AAD bearer token is never printed. `LoginMessage`'s own
-// Debug redacts the SQL password; this keeps the federated-auth token redacted
-// too (its derived Debug would otherwise leak the full token via that field).
-impl std::fmt::Debug for FedAuthExt<'_> {
+// `SecretString` has no `PartialEq`; this test-only impl compares the exposed
+// token so the round-trip tests keep working.
+#[cfg(test)]
+impl PartialEq for FedAuthExt {
+    fn eq(&self, other: &Self) -> bool {
+        self.fed_auth_echo == other.fed_auth_echo
+            && self.nonce == other.nonce
+            && self.fed_auth_token.expose_secret() == other.fed_auth_token.expose_secret()
+    }
+}
+
+#[cfg(test)]
+impl Eq for FedAuthExt {}
+
+// The `fed_auth_token` is a `secrecy::SecretString`, so it self-redacts in
+// `Debug` output; a derive would keep the AAD bearer token safe on that field.
+// This manual impl is retained only to summarize `nonce` as `<present>`/`None`
+// rather than dumping the raw nonce bytes a derive would print.
+impl std::fmt::Debug for FedAuthExt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FedAuthExt")
             .field("fed_auth_echo", &self.fed_auth_echo)
-            .field("fed_auth_token", &"<HIDDEN>")
+            .field("fed_auth_token", &self.fed_auth_token)
             .field("nonce", &self.nonce.map(|_| "<present>"))
             .finish()
     }
@@ -153,7 +168,6 @@ impl std::fmt::Debug for FedAuthExt<'_> {
 
 /// the login packet
 #[derive(Clone, Default)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct LoginMessage<'a> {
     /// the highest TDS version the client supports
     tds_version: FeatureLevel,
@@ -176,16 +190,51 @@ pub struct LoginMessage<'a> {
     client_lcid: u32,
     hostname: Cow<'a, str>,
     username: Cow<'a, str>,
-    password: Cow<'a, str>,
+    // Credentials are stored as `SecretString`: zeroized on drop and redacted
+    // from `Debug`. The plaintext is exposed only at the point its bytes are
+    // written into the LOGIN7 buffer (see `encode_to_boxed_slice`).
+    password: SecretString,
     app_name: Cow<'a, str>,
     server_name: Cow<'a, str>,
     /// the default database to connect to
     db_name: Cow<'a, str>,
-    fed_auth_ext: Option<FedAuthExt<'a>>,
+    fed_auth_ext: Option<FedAuthExt>,
 }
 
-// Manual Debug so the plaintext `password` is never printed (every other
-// credential-bearing type in the crate redacts it the same way).
+// `SecretString` has no `PartialEq`; this test-only impl compares the exposed
+// password so the encode/decode round-trip tests keep working.
+#[cfg(test)]
+impl PartialEq for LoginMessage<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.tds_version == other.tds_version
+            && self.packet_size == other.packet_size
+            && self.client_prog_ver == other.client_prog_ver
+            && self.client_pid == other.client_pid
+            && self.connection_id == other.connection_id
+            && self.option_flags_1 == other.option_flags_1
+            && self.option_flags_2 == other.option_flags_2
+            && self.integrated_security == other.integrated_security
+            && self.type_flags == other.type_flags
+            && self.option_flags_3 == other.option_flags_3
+            && self.client_timezone == other.client_timezone
+            && self.client_lcid == other.client_lcid
+            && self.hostname == other.hostname
+            && self.username == other.username
+            && self.app_name == other.app_name
+            && self.server_name == other.server_name
+            && self.db_name == other.db_name
+            && self.fed_auth_ext == other.fed_auth_ext
+            && self.password.expose_secret() == other.password.expose_secret()
+    }
+}
+
+#[cfg(test)]
+impl Eq for LoginMessage<'_> {}
+
+// Kept as a hand-written impl for defense-in-depth even though `password`
+// self-redacts via `SecretString` (`[REDACTED]`) and the output now matches a
+// derive. Enumerating every field explicitly forces any future field to be
+// consciously handled here; a derive would silently print a newly-added secret.
 impl std::fmt::Debug for LoginMessage<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LoginMessage")
@@ -203,7 +252,7 @@ impl std::fmt::Debug for LoginMessage<'_> {
             .field("client_lcid", &self.client_lcid)
             .field("hostname", &self.hostname)
             .field("username", &self.username)
-            .field("password", &"<HIDDEN>")
+            .field("password", &self.password)
             .field("app_name", &self.app_name)
             .field("server_name", &self.server_name)
             .field("db_name", &self.db_name)
@@ -311,13 +360,13 @@ impl<'a> LoginMessage<'a> {
         self.username = user_name.into();
     }
 
-    pub fn password(&mut self, password: impl Into<Cow<'a, str>>) {
-        self.password = password.into();
+    pub fn password(&mut self, password: impl Into<String>) {
+        self.password = crate::client::auth::secret_from_string(password.into());
     }
 
     pub fn aad_token(
         &mut self,
-        token: impl Into<Cow<'a, str>>,
+        token: impl Into<String>,
         fed_auth_echo: bool,
         nonce: Option<[u8; 32]>,
     ) {
@@ -325,7 +374,7 @@ impl<'a> LoginMessage<'a> {
 
         self.fed_auth_ext = Some(FedAuthExt {
             fed_auth_echo,
-            fed_auth_token: token.into(),
+            fed_auth_token: crate::client::auth::secret_from_string(token.into()),
             nonce,
         })
     }
@@ -339,15 +388,76 @@ impl<'a> LoginMessage<'a> {
     }
 
     /// Sets the requested TDS packet size.
-    ///
-    /// Valid values are 512 to 32767. The server may negotiate a different size.
-    /// Larger packet sizes can improve bulk insert performance.
     pub fn packet_size(&mut self, size: u32) {
         self.packet_size = size;
     }
 
-    pub(crate) fn encode_to_vec(self) -> crate::Result<Zeroizing<Vec<u8>>> {
-        let mut cursor = Cursor::new(Vec::with_capacity(512));
+    /// Exact number of bytes [`Self::encode_to_boxed_slice`] will write, i.e. the final
+    /// length of the LOGIN7 buffer.
+    ///
+    /// This is used to reserve the whole buffer up front so it never reallocates
+    /// while the (obfuscated) password lives inside it — see the security note
+    /// in `encode_to_boxed_slice`. The layout mirrors the writes in `encode_to_boxed_slice`
+    /// exactly; if that layout changes this must change with it (the capacity
+    /// assertion at the end of `encode_to_boxed_slice` guards against drift).
+    fn encoded_len(&self) -> usize {
+        // Fixed prefix written before any variable-length data. This equals the
+        // initial `data_offset` computed in `encode_to_boxed_slice`:
+        //   4 (length) + 5 * 4 (header u32s) + 4 (flag bytes) + 2 * 4 (tz + lcid)
+        //     = 36 bytes of fixed header, then
+        //   var_data.len() (13) * 2 * 2 offset/length table entries + 6
+        //     (2 extra ClientId bytes + 4-byte cbSSPILong)
+        //     = 36 + 52 + 6 = 94.
+        const FIXED_OVERHEAD: usize = 94;
+
+        // Every variable-length string is encoded as UTF-16 (2 bytes/unit).
+        fn utf16_bytes(s: &str) -> usize {
+            s.encode_utf16().count() * 2
+        }
+
+        let mut len = FIXED_OVERHEAD;
+        len += utf16_bytes(&self.hostname);
+        len += utf16_bytes(&self.username);
+        len += utf16_bytes(self.password.expose_secret());
+        len += utf16_bytes(&self.app_name);
+        len += utf16_bytes(&self.server_name);
+        len += utf16_bytes(&self.db_name);
+
+        if let Some(ref bytes) = self.integrated_security {
+            len += bytes.len();
+        }
+
+        if let Some(ref ext) = self.fed_auth_ext {
+            // 4 (FeatureExt data offset) + 1 (FEA_EXT_FEDAUTH) + 4 (feature ext
+            // length) + 1 (options) + 4 (token length) + token bytes + nonce
+            // + 1 (FEA_EXT_TERMINATOR).
+            len += 15 + utf16_bytes(ext.fed_auth_token.expose_secret());
+            if ext.nonce.is_some() {
+                len += 32;
+            }
+        }
+
+        len
+    }
+
+    pub(crate) fn encode_to_boxed_slice(self) -> crate::Result<Zeroizing<Box<[u8]>>> {
+        // SECURITY (password zeroization): the password is written into this
+        // buffer (only lightly obfuscated with a trivially reversible transform)
+        // and the returned `Vec` is wrapped in `Zeroizing` so it is wiped on
+        // drop. That wipe only covers the buffer's *current* heap allocation. If
+        // the `Vec` were to reallocate *after* the password bytes were written
+        // (e.g. because a later field such as db_name or the fed-auth token grew
+        // it past its capacity), the old allocation would be freed WITHOUT being
+        // zeroized, leaving a recoverable plaintext-equivalent copy of the
+        // password in freed heap.
+        //
+        // To make that impossible we reserve the exact final size up front,
+        // before writing any variable-length data, so no reallocation can occur
+        // during encoding. The `assert_eq!` at the end verifies the capacity
+        // never changed, so any future change that breaks this invariant fails
+        // loudly instead of silently leaking a password copy.
+        let mut cursor = Cursor::new(Vec::with_capacity(self.encoded_len()));
+        let reserved_capacity = cursor.get_ref().capacity();
 
         // Space for the length
         cursor.write_u32::<LittleEndian>(0)?;
@@ -366,21 +476,27 @@ impl<'a> LoginMessage<'a> {
         cursor.write_u32::<LittleEndian>(self.client_timezone as u32)?;
         cursor.write_u32::<LittleEndian>(self.client_lcid)?;
 
-        // variable length data (OffsetLength)
-        let var_data = [
+        // variable length data (OffsetLength). Expose the password only here, as
+        // a short-lived `&str` borrowed for the duration of this encode; the
+        // resulting bytes land in the `Zeroizing` buffer returned below.
+        let password = self.password.expose_secret();
+        // `13` is the number of TDS LOGIN7 variable-length `OffsetLength` fields
+        // assembled in `var_data`; it must equal the element count of the
+        // literal below. The annotation is kept for the mixed-element coercion.
+        let var_data: [&str; 13] = [
             &self.hostname,
             &self.username,
-            &self.password,
+            password,
             &self.app_name,
             &self.server_name,
-            &"".into(), // 5. ibExtension
-            &"".into(), // ibCltIntName
-            &"".into(), // ibLanguage
+            "", // 5. ibExtension
+            "", // ibCltIntName
+            "", // ibLanguage
             &self.db_name,
-            &"".into(), // 9. ClientId (6 bytes); this is included in var_data so we don't lack the bytes of cbSspiLong (4=2*2) and can insert it at the correct position
-            &"".into(), // 10. ibSSPI
-            &"".into(), // ibAtchDBFile
-            &"".into(), // ibChangePassword
+            "", // 9. ClientId (6 bytes); this is included in var_data so we don't lack the bytes of cbSspiLong (4=2*2) and can insert it at the correct position
+            "", // 10. ibSSPI
+            "", // ibAtchDBFile
+            "", // ibChangePassword
         ];
 
         let mut data_offset = cursor.position() as usize + var_data.len() * 2 * 2 + 6;
@@ -466,11 +582,30 @@ impl<'a> LoginMessage<'a> {
 
             cursor.write_u8(FEA_EXT_FEDAUTH)?;
 
-            let mut token = Cursor::new(Vec::new());
-            for codepoint in fed_auth_ext.fed_auth_token.encode_utf16() {
+            // SECURITY (fed-auth token): the token is a bearer credential. Like
+            // the password buffer above, reserve its exact final size up front
+            // (one UTF-16 code unit is 2 bytes) so this temporary buffer never
+            // reallocates while holding the token — a realloc would free the old
+            // allocation without zeroizing it, leaking a recoverable copy. It is
+            // wrapped in `Zeroizing` so it is wiped on drop as well.
+            // Expose the fed-auth token only to size and write its bytes; they
+            // go into the `Zeroizing` buffer and the local `token` Vec is
+            // wrapped in `Zeroizing` below.
+            let fed_auth_token = fed_auth_ext.fed_auth_token.expose_secret();
+            let token_capacity = fed_auth_token.encode_utf16().count() * 2;
+            let mut token = Cursor::new(Vec::with_capacity(token_capacity));
+            for codepoint in fed_auth_token.encode_utf16() {
                 token.write_u16::<LittleEndian>(codepoint)?;
             }
-            let mut token = token.into_inner();
+            // Wrap in `Zeroizing` so the finished token buffer is also wiped on
+            // drop. (`Cursor` cannot be built over a `Zeroizing` inner because
+            // `Write` is only implemented for a fixed set of inner types.)
+            let mut token = Zeroizing::new(token.into_inner());
+            debug_assert_eq!(
+                token.capacity(),
+                token_capacity,
+                "fed-auth token buffer reallocated: a copy may remain in freed heap"
+            );
 
             // options (1) + TokenLength(4) + Token.length + nonce.length
             let feature_ext_length =
@@ -499,15 +634,33 @@ impl<'a> LoginMessage<'a> {
         cursor.set_position(0);
         cursor.write_u32::<LittleEndian>(cursor.get_ref().len() as u32)?;
 
-        Ok(Zeroizing::new(cursor.into_inner()))
+        // The password lived in this buffer; a reallocation here would have
+        // leaked an un-zeroized copy into freed heap (see the security note
+        // above). Reserving `encoded_len()` up front must have prevented any
+        // growth — verify the invariant held.
+        assert_eq!(
+            cursor.get_ref().capacity(),
+            reserved_capacity,
+            "LOGIN7 encode buffer reallocated during encoding: a plaintext-equivalent \
+             password copy may have been left in freed heap. `encoded_len()` under-reserved."
+        );
+
+        // The capacity now provably equals the length (asserted above), so
+        // `into_boxed_slice()` will NOT shrink-reallocate — a shrink realloc
+        // would free the current allocation without zeroizing it, leaking the
+        // very password copy this buffer is protecting. Returning a boxed slice
+        // also means the finished buffer can no longer be grown by a caller.
+        Ok(Zeroizing::new(cursor.into_inner().into_boxed_slice()))
     }
 }
 
 impl<'a> Encode<BytesMut> for LoginMessage<'a> {
     fn encode(self, dst: &mut BytesMut) -> crate::Result<()> {
-        let mut encoded = self.encode_to_vec()?;
-        dst.extend_from_slice(encoded.as_slice());
-        encoded.zeroize();
+        // `encoded` is `Zeroizing<Box<[u8]>>`; it is wiped on drop at the end of
+        // this function, immediately after the copy into `dst`, so no explicit
+        // `zeroize()` is needed here.
+        let encoded = self.encode_to_boxed_slice()?;
+        dst.extend_from_slice(&encoded[..]);
 
         Ok(())
     }
@@ -747,6 +900,120 @@ mod tests {
     }
 
     #[test]
+    fn encoded_len_matches_actual_output_length() {
+        // The reserved capacity must equal the bytes actually produced, so no
+        // reallocation can occur while the password is in the buffer.
+        let mut login = LoginMessage::new();
+        login.db_name("some-database");
+        login.user_name("some-user");
+        login.password("hunter2");
+        login.server_name("some-server");
+
+        let expected = login.encoded_len();
+        let encoded = login
+            .encode_to_boxed_slice()
+            .expect("encode should succeed");
+        assert_eq!(encoded.len(), expected);
+    }
+
+    #[test]
+    fn large_fields_do_not_reallocate_encode_buffer() {
+        // Fields far larger than the old fixed 512-byte capacity: with the old
+        // code the Vec would reallocate after the password was written, leaking
+        // an un-zeroized copy. `encode_to_boxed_slice` now asserts the capacity never
+        // changed, so this both exercises and enforces the fix.
+        let mut login = LoginMessage::new();
+        login.user_name("u".repeat(200));
+        login.password("p".repeat(400));
+        login.db_name("d".repeat(400));
+        login.server_name("s".repeat(200));
+        login.app_name("a".repeat(200));
+
+        let expected = login.encoded_len();
+        let encoded = login
+            .encode_to_boxed_slice()
+            .expect("encode should succeed");
+        assert_eq!(encoded.len(), expected);
+    }
+
+    #[test]
+    fn large_fed_auth_token_does_not_reallocate() {
+        // Same invariant on the fed-auth path, whose token/nonce are written
+        // after the password.
+        let mut login = LoginMessage::new();
+        login.password("p".repeat(300));
+        login.db_name("d".repeat(300));
+        login.aad_token("t".repeat(500), true, Some([7u8; 32]));
+
+        let expected = login.encoded_len();
+        let encoded = login
+            .encode_to_boxed_slice()
+            .expect("encode should succeed");
+        assert_eq!(encoded.len(), expected);
+    }
+
+    #[test]
+    fn encode_to_boxed_slice_returns_exact_len_that_round_trips() {
+        // The buffer is now a `Box<[u8]>` produced via `into_boxed_slice()` from
+        // a Vec whose len equals its (reserved) capacity, so the boxed slice
+        // must be exactly `encoded_len()` bytes — no shrink-realloc leak — and it
+        // must still decode back into an equivalent message.
+        let mut login = LoginMessage::new();
+        login.db_name("some-database");
+        login.user_name("some-user");
+        login.password("hunter2");
+        login.server_name("some-server");
+
+        let expected_len = login.encoded_len();
+        let encoded: Zeroizing<Box<[u8]>> = login
+            .clone()
+            .encode_to_boxed_slice()
+            .expect("encode should succeed");
+        assert_eq!(
+            encoded.len(),
+            expected_len,
+            "boxed login buffer must be exactly encoded_len() bytes (no shrink-realloc)"
+        );
+
+        let mut buf = BytesMut::from(&encoded[..]);
+        let decoded = LoginMessage::decode(&mut buf).expect("decode should succeed");
+        assert_eq!(login, decoded);
+    }
+
+    #[test]
+    fn fed_auth_token_encode_path_produces_correct_output() {
+        // Exercises the fed-auth token buffer specifically: a non-empty token
+        // and nonce force the `encode_to_boxed_slice` fed-auth branch to build and copy
+        // the token temp buffer (whose capacity==len invariant is checked by an
+        // internal debug_assert, so this test would panic on realloc). Assert
+        // the encoded bytes decode back to exactly the token/echo/nonce we set.
+        let token = "a-fake-security-token-value";
+        let nonce = [9u8; 32];
+
+        let mut login = LoginMessage::new();
+        login.password("hunter2");
+        login.aad_token(token, true, Some(nonce));
+
+        let expected_len = login.encoded_len();
+        let encoded = login
+            .encode_to_boxed_slice()
+            .expect("encode should succeed");
+        assert_eq!(
+            encoded.len(),
+            expected_len,
+            "fed-auth login buffer must be exactly encoded_len() bytes (no realloc)"
+        );
+
+        let mut buf = BytesMut::from(&encoded[..]);
+        let decoded = LoginMessage::decode(&mut buf).expect("decode should succeed");
+
+        let ext = decoded.fed_auth_ext.expect("fed_auth_ext must be present");
+        assert_eq!(ext.fed_auth_token.expose_secret(), token);
+        assert!(ext.fed_auth_echo);
+        assert_eq!(ext.nonce, Some(nonce));
+    }
+
+    #[test]
     fn login_message_with_fed_auth_round_trip() {
         let mut payload = BytesMut::new();
         let mut login = LoginMessage::new();
@@ -833,13 +1100,46 @@ mod tests {
     #[test]
     fn debug_redacts_fed_auth_token() {
         let mut login = LoginMessage::new();
-        login.aad_token("super-secret-aad-token", true, Some([9u8; 32]));
+        // Distinctive plaintext so the assertion is load-bearing: a generic
+        // "REDACTED" check is vacuous because the always-present `password:
+        // SecretString` field prints "REDACTED" regardless of the fed-auth
+        // token. Asserting this exact plaintext is absent fails iff the token
+        // leaks.
+        let token = "fed-auth-token-PLAINTEXT-XYZ";
+        login.aad_token(token, true, Some([9u8; 32]));
+        assert!(
+            login.fed_auth_ext.is_some(),
+            "test must exercise a LoginMessage whose fed_auth_ext is Some"
+        );
 
         let dbg = format!("{login:?}");
         assert!(
-            !dbg.contains("super-secret-aad-token"),
+            !dbg.contains(token),
             "AAD token leaked in Debug output: {dbg}"
         );
-        assert!(dbg.contains("HIDDEN"));
+    }
+
+    #[test]
+    fn debug_redacts_login_password() {
+        let mut login = LoginMessage::new();
+        login.user_name("some-user");
+        login.password("super-secret-login-pw");
+
+        let dbg = format!("{login:?}");
+        assert!(
+            !dbg.contains("super-secret-login-pw"),
+            "password leaked in Debug output: {dbg}"
+        );
+        assert!(dbg.contains("REDACTED"), "password not redacted: {dbg}");
+        // Non-secret fields remain visible for diagnostics.
+        assert!(dbg.contains("some-user"), "username should be shown: {dbg}");
+    }
+
+    #[test]
+    fn password_setter_stores_exposable_secret() {
+        let mut login = LoginMessage::new();
+        login.password("hunter2");
+        // The stored `SecretString` exposes exactly the plaintext provided.
+        assert_eq!(login.password.expose_secret(), "hunter2");
     }
 }

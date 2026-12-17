@@ -203,6 +203,7 @@ mod tests {
             base: BaseMetaDataColumn {
                 flags: ColumnFlag::Nullable.into(),
                 ty: TypeInfo::FixedLen(FixedLenType::Bit),
+                table_name: None,
             },
             col_name: Default::default(),
         }];
@@ -211,6 +212,55 @@ mod tests {
 
         row.encode(&mut buf_with_columns)
             .expect_err("wrong number of columns");
+    }
+
+    // A row whose encoding fails partway (here: an out-of-range money value in
+    // the second column, after the Row token byte and first column are already
+    // written) must be rolled back by the caller so the bulk stream stays in
+    // sync. This mirrors `BulkLoadRequest::send`'s snapshot-and-truncate logic.
+    #[tokio::test]
+    async fn partial_row_can_be_rolled_back_on_encode_error() {
+        use crate::tds::codec::type_info::VarLenContext;
+        use crate::{ColumnData, VarLenType};
+
+        let columns = vec![
+            MetaDataColumn {
+                base: BaseMetaDataColumn {
+                    flags: ColumnFlag::Nullable.into(),
+                    ty: TypeInfo::FixedLen(FixedLenType::Int4),
+                    table_name: None,
+                },
+                col_name: Default::default(),
+            },
+            MetaDataColumn {
+                base: BaseMetaDataColumn {
+                    flags: ColumnFlag::Nullable.into(),
+                    ty: TypeInfo::VarLenSized(VarLenContext::new(VarLenType::Money, 8, None)),
+                    table_name: None,
+                },
+                col_name: Default::default(),
+            },
+        ];
+
+        // Pretend some earlier, fully-encoded rows already sit in the buffer.
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let snapshot = buf.to_vec();
+        let start = buf.len();
+
+        let mut row = TokenRow::new();
+        row.push(ColumnData::I32(Some(1)));
+        row.push(ColumnData::F64(Some(1e18))); // out of range for money
+
+        let mut buf_with_columns = BytesMutWithDataColumns::new(&mut buf, &columns);
+        let err = row.encode(&mut buf_with_columns).unwrap_err();
+        assert!(matches!(err, crate::Error::BulkInput(_)), "got {err:?}");
+
+        // Partial bytes (Row token + first column) were written...
+        assert!(buf.len() > start, "expected a partial row to be present");
+        // ...and truncating back to the snapshot restores the buffer exactly.
+        buf.truncate(start);
+        assert_eq!(buf.to_vec(), snapshot);
     }
 
     #[tokio::test]
@@ -260,9 +310,8 @@ mod tests {
 
     #[test]
     fn row_bitmap_is_null_checks_correct_bit() {
-        // Only bit 3 is set in the single bitmap byte. is_null must consult that
-        // exact bit; a `<<`->`>>` mutation would look at bit -3 (i.e. 0) and
-        // report the wrong columns.
+        // Only bit 3 is set in the single bitmap byte; is_null must consult that
+        // exact bit.
         let bitmap = RowBitmap {
             data: vec![0b0000_1000],
         };
@@ -295,6 +344,7 @@ mod tests {
                 base: BaseMetaDataColumn {
                     flags: ColumnFlag::Nullable.into(),
                     ty: TypeInfo::FixedLen(FixedLenType::Bit),
+                    table_name: None,
                 },
                 col_name: Default::default(),
             },
@@ -302,6 +352,7 @@ mod tests {
                 base: BaseMetaDataColumn {
                     flags: ColumnFlag::Nullable.into(),
                     ty: TypeInfo::FixedLen(FixedLenType::Int4),
+                    table_name: None,
                 },
                 col_name: Default::default(),
             },
@@ -324,6 +375,7 @@ mod tests {
                 base: BaseMetaDataColumn {
                     flags: ColumnFlag::Nullable.into(),
                     ty: TypeInfo::FixedLen(FixedLenType::Int4),
+                    table_name: None,
                 },
                 col_name: Default::default(),
             }],
@@ -364,6 +416,7 @@ mod tests {
                     base: BaseMetaDataColumn {
                         flags: ColumnFlag::Nullable.into(),
                         ty: TypeInfo::FixedLen(FixedLenType::Int4),
+                        table_name: None,
                     },
                     col_name: Default::default(),
                 },
@@ -371,6 +424,7 @@ mod tests {
                     base: BaseMetaDataColumn {
                         flags: ColumnFlag::Nullable.into(),
                         ty: TypeInfo::FixedLen(FixedLenType::Int4),
+                        table_name: None,
                     },
                     col_name: Default::default(),
                 },

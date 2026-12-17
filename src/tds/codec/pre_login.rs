@@ -10,7 +10,6 @@ use uuid::Uuid;
 
 /// Client application activity id token used for debugging purposes introduced
 /// in TDS 7.4.
-#[allow(unused)]
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct ActivityId {
@@ -23,7 +22,7 @@ impl ActivityId {
     /// activity [`Uuid`] and a monotonically increasing sequence number. The
     /// value is emitted in the PRELOGIN packet so a server administrator can
     /// correlate the connection in server-side traces.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(id: Uuid, sequence: u32) -> Self {
         Self { id, sequence }
     }
@@ -108,6 +107,14 @@ impl PreloginMessage {
             (EncryptionLevel::Off, EncryptionLevel::Off) => EncryptionLevel::Off,
             (EncryptionLevel::On, EncryptionLevel::Off)
             | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
+                return Err(Error::Protocol(
+                    "Server does not allow the requested encryption level.".into(),
+                ))
+            }
+            // The client required encryption but the server declined it: this is
+            // a hard failure, not a silent downgrade to `On`.
+            (EncryptionLevel::Required, EncryptionLevel::Off)
+            | (EncryptionLevel::Required, EncryptionLevel::NotSupported) => {
                 return Err(Error::Protocol(
                     "Server does not allow the requested encryption level.".into(),
                 ))
@@ -224,7 +231,7 @@ impl Decode<BytesMut> for PreloginMessage {
             let token = cursor.read_u8()?;
 
             // read until terminator
-            if token == 0xff {
+            if token == PRELOGIN_TERMINATOR {
                 break;
             }
 
@@ -236,8 +243,7 @@ impl Decode<BytesMut> for PreloginMessage {
 
             // verify whether the server acts in accordance to what we requested
             // and if we can handle on what we seemingly agreed to
-            // Unrecognized (e.g. newer) pre-login option tokens are skipped;
-            // this is intentional forward-compatibility, not a bug.
+            // Unrecognized pre-login option tokens are rejected as a protocol error.
             match token {
                 // version
                 PRELOGIN_VERSION => {
@@ -628,7 +634,7 @@ mod tests {
 
         match result {
             Err(Error::Protocol(_)) => {}
-            other => panic!("expected Err(Error::Protocol), got {:?}", other),
+            other => panic!("expected Err(Error::Protocol), got {other:?}"),
         }
 
         // A matching, valid negotiation still succeeds.
@@ -637,5 +643,25 @@ mod tests {
             prelogin.negotiated_encryption(EncryptionLevel::On).unwrap(),
             EncryptionLevel::On
         );
+    }
+
+    #[cfg(any(
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "vendored-openssl"
+    ))]
+    #[test]
+    fn negotiated_encryption_required_rejects_declined_level() {
+        // The client required encryption; a server that responds `Off` or
+        // `NotSupported` must be a hard protocol error, not a silent downgrade.
+        for server in [EncryptionLevel::Off, EncryptionLevel::NotSupported] {
+            let mut prelogin = PreloginMessage::new();
+            prelogin.encryption = server;
+
+            match prelogin.negotiated_encryption(EncryptionLevel::Required) {
+                Err(Error::Protocol(_)) => {}
+                other => panic!("expected Err(Error::Protocol) for {server:?}, got {other:?}"),
+            }
+        }
     }
 }

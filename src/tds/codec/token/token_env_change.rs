@@ -63,8 +63,14 @@ impl fmt::Display for EnvChangeTy {
 
 #[derive(Debug)]
 pub enum TokenEnvChange {
-    Database(String, String),
-    PacketSize(u32, u32),
+    Database {
+        old: String,
+        new: String,
+    },
+    PacketSize {
+        old: u32,
+        new: u32,
+    },
     SqlCollation {
         old: Option<Collation>,
         new: Option<Collation>,
@@ -84,10 +90,10 @@ pub enum TokenEnvChange {
 impl fmt::Display for TokenEnvChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Database(ref new, ref old) => {
+            Self::Database { old, new } => {
                 write!(f, "Database change from '{}' to '{}'", old, new)
             }
-            Self::PacketSize(new, old) => {
+            Self::PacketSize { old, new } => {
                 write!(f, "Packet size change from '{}' to '{}'", old, new)
             }
             Self::SqlCollation { old, new } => match (old, new) {
@@ -110,6 +116,21 @@ impl fmt::Display for TokenEnvChange {
     }
 }
 
+/// Read a `B_VARCHAR`: a single `u8` UTF-16 code-unit count followed by that
+/// many little-endian `u16` code units, decoded strictly as UTF-16. Kept
+/// behavior-identical to the inlined copies it replaces (a `FromUtf16Error`
+/// surfaces as `Error::Utf16` via `?`).
+fn read_b_varchar<R: Read>(buf: &mut R) -> crate::Result<String> {
+    let len = buf.read_u8()? as usize;
+    let mut units = vec![0u16; len];
+
+    for unit in units.iter_mut() {
+        *unit = buf.read_u16::<LittleEndian>()?;
+    }
+
+    Ok(String::from_utf16(&units[..])?)
+}
+
 impl TokenEnvChange {
     pub(crate) async fn decode<R>(src: &mut R) -> crate::Result<Self>
     where
@@ -119,7 +140,8 @@ impl TokenEnvChange {
 
         // We read all the bytes now, due to whatever environment change tokens
         // we read, they might contain padding zeroes in the end we must
-        // discard.
+        // discard. `len` is bounded by the u16 length field (<= 64 KiB), so no
+        // named allocation cap is required here.
         let mut bytes = vec![0; len];
         src.read_exact(&mut bytes[0..len]).await?;
 
@@ -131,46 +153,22 @@ impl TokenEnvChange {
 
         let token = match ty {
             EnvChangeTy::Database => {
-                let len = buf.read_u8()? as usize;
-                let mut bytes = vec![0; len];
+                let new_value = read_b_varchar(&mut buf)?;
+                let old_value = read_b_varchar(&mut buf)?;
 
-                for item in bytes.iter_mut().take(len) {
-                    *item = buf.read_u16::<LittleEndian>()?;
+                TokenEnvChange::Database {
+                    new: new_value,
+                    old: old_value,
                 }
-
-                let new_value = String::from_utf16(&bytes[..])?;
-
-                let len = buf.read_u8()? as usize;
-                let mut bytes = vec![0; len];
-
-                for item in bytes.iter_mut().take(len) {
-                    *item = buf.read_u16::<LittleEndian>()?;
-                }
-
-                let old_value = String::from_utf16(&bytes[..])?;
-
-                TokenEnvChange::Database(new_value, old_value)
             }
             EnvChangeTy::PacketSize => {
-                let len = buf.read_u8()? as usize;
-                let mut bytes = vec![0; len];
+                let new_value = read_b_varchar(&mut buf)?;
+                let old_value = read_b_varchar(&mut buf)?;
 
-                for item in bytes.iter_mut().take(len) {
-                    *item = buf.read_u16::<LittleEndian>()?;
+                TokenEnvChange::PacketSize {
+                    new: new_value.parse()?,
+                    old: old_value.parse()?,
                 }
-
-                let new_value = String::from_utf16(&bytes[..])?;
-
-                let len = buf.read_u8()? as usize;
-                let mut bytes = vec![0; len];
-
-                for item in bytes.iter_mut().take(len) {
-                    *item = buf.read_u16::<LittleEndian>()?;
-                }
-
-                let old_value = String::from_utf16(&bytes[..])?;
-
-                TokenEnvChange::PacketSize(new_value.parse()?, old_value.parse()?)
             }
             EnvChangeTy::SqlCollation => {
                 let len = buf.read_u8()? as usize;
@@ -247,15 +245,7 @@ impl TokenEnvChange {
                 TokenEnvChange::Routing { host, port }
             }
             EnvChangeTy::Rtls => {
-                let len = buf.read_u8()? as usize;
-                let mut bytes = vec![0; len];
-
-                for item in bytes.iter_mut().take(len) {
-                    *item = buf.read_u16::<LittleEndian>()?;
-                }
-
-                let mirror_name = String::from_utf16(&bytes[..])?;
-
+                let mirror_name = read_b_varchar(&mut buf)?;
                 TokenEnvChange::ChangeMirror(mirror_name)
             }
             ty => TokenEnvChange::Ignored(ty),
@@ -275,7 +265,10 @@ mod tests {
     #[test]
     fn database_display_uses_old_then_new() {
         // Fields are stored (new, old); Display must print "from old to new".
-        let change = TokenEnvChange::Database("newdb".to_string(), "olddb".to_string());
+        let change = TokenEnvChange::Database {
+            new: "newdb".to_string(),
+            old: "olddb".to_string(),
+        };
         assert_eq!(
             format!("{}", change),
             "Database change from 'olddb' to 'newdb'"
@@ -285,7 +278,10 @@ mod tests {
     #[test]
     fn packet_size_display_uses_old_then_new() {
         // Fields are stored (new, old); Display must print "from old to new".
-        let change = TokenEnvChange::PacketSize(8192, 4096);
+        let change = TokenEnvChange::PacketSize {
+            new: 8192,
+            old: 4096,
+        };
         assert_eq!(
             format!("{}", change),
             "Packet size change from '4096' to '8192'"
@@ -322,7 +318,7 @@ mod tests {
             .unwrap();
 
         match decoded {
-            TokenEnvChange::Database(new, old) => {
+            TokenEnvChange::Database { new, old } => {
                 assert_eq!(new, "newdb");
                 assert_eq!(old, "olddb");
             }
@@ -342,7 +338,7 @@ mod tests {
             .unwrap();
 
         match decoded {
-            TokenEnvChange::PacketSize(new, old) => {
+            TokenEnvChange::PacketSize { new, old } => {
                 assert_eq!(new, 8192);
                 assert_eq!(old, 4096);
             }

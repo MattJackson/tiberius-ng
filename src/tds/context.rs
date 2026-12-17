@@ -1,6 +1,7 @@
 use super::codec::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Context, that might be required to make sure we understand and are understood by the server
 #[derive(Debug)]
@@ -14,11 +15,36 @@ pub(crate) struct Context {
     /// COMPUTE clause id that the matching `ALTROW` rows refer back to.
     alt_metas: HashMap<u16, Arc<TokenAltMetaData<'static>>>,
     spn: Option<String>,
+    /// Per-response deadline for reading command results, propagated from
+    /// [`Config::command_timeout`](crate::Config::command_timeout) at connect
+    /// time. `None` means unbounded. Read by the token stream to bound each
+    /// server round-trip (see `TokenStream::try_unfold`).
+    command_timeout: Option<Duration>,
+    /// When `true`, NVARCHAR/NTEXT row values that contain malformed UTF-16
+    /// (e.g. unpaired surrogates that SQL Server stored as unchecked UCS-2)
+    /// are decoded losslessly by replacing each invalid sequence with the
+    /// Unicode replacement character (U+FFFD) instead of aborting the row
+    /// stream with a protocol error. Propagated from
+    /// [`Config::lossy_utf16_decoding`](crate::Config::lossy_utf16_decoding) at
+    /// connect time. Defaults to `false` (strict decoding).
+    lossy_utf16: bool,
+    /// Replaces invalid code-page row sequences with U+FFFD when enabled by
+    /// [`Config::lossy_codepage_decoding`](crate::Config::lossy_codepage_decoding)
+    /// at connect time. Defaults to `false`, independently of `lossy_utf16`.
+    lossy_codepage: bool,
 }
 
 impl Context {
     pub fn new() -> Context {
         Context {
+            // Overwritten with the server's negotiated TDS version from LOGINACK
+            // on a successful login (`set_version`, called from
+            // `TokenStream::get_login_ack` in stream/token.rs). tiberius targets
+            // TDS 7.2+ (SQL Server 2005+), so this default's 7.2+ field widths
+            // (4-byte ERROR/INFO LineNumber, 8-byte DONE row-count) are correct
+            // for all supported servers even on the login-failure path, where no
+            // LOGINACK ever arrives to update this value. A pre-7.2 server that
+            // rejects login is out of supported scope.
             version: FeatureLevel::SqlServerN,
             packet_size: 4096,
             packet_id: 0,
@@ -26,6 +52,9 @@ impl Context {
             last_meta: None,
             alt_metas: HashMap::new(),
             spn: None,
+            command_timeout: None,
+            lossy_utf16: false,
+            lossy_codepage: false,
         }
     }
 
@@ -62,6 +91,44 @@ impl Context {
         self.packet_size = new_size;
     }
 
+    /// The per-response command timeout, if any. See
+    /// [`Config::command_timeout`](crate::Config::command_timeout).
+    pub(crate) fn command_timeout(&self) -> Option<Duration> {
+        self.command_timeout
+    }
+
+    /// Records the per-response command timeout negotiated from the [`Config`]
+    /// at connect time.
+    ///
+    /// [`Config`]: crate::Config
+    pub(crate) fn set_command_timeout(&mut self, timeout: Option<Duration>) {
+        self.command_timeout = timeout;
+    }
+
+    /// Whether malformed UTF-16 in NVARCHAR/NTEXT row values should be decoded
+    /// losslessly (replacing invalid sequences with U+FFFD) rather than
+    /// erroring. See
+    /// [`Config::lossy_utf16_decoding`](crate::Config::lossy_utf16_decoding).
+    pub(crate) fn lossy_utf16(&self) -> bool {
+        self.lossy_utf16
+    }
+
+    /// Records whether lossy UTF-16 decoding is enabled, negotiated from the
+    /// [`Config`](crate::Config) at connect time.
+    pub(crate) fn set_lossy_utf16(&mut self, lossy: bool) {
+        self.lossy_utf16 = lossy;
+    }
+
+    /// Whether malformed code-page row values use replacement decoding.
+    pub(crate) fn lossy_codepage(&self) -> bool {
+        self.lossy_codepage
+    }
+
+    /// Records the code-page decoding preference from the connection config.
+    pub(crate) fn set_lossy_codepage(&mut self, lossy: bool) {
+        self.lossy_codepage = lossy;
+    }
+
     pub fn transaction_descriptor(&self) -> [u8; 8] {
         self.transaction_desc
     }
@@ -70,9 +137,9 @@ impl Context {
         self.transaction_desc = desc;
     }
 
-    /// Overrides the negotiated protocol version. Used by tests to exercise
-    /// version-dependent decode paths (e.g. the pre-2005 4-byte DONE rowcount).
-    #[cfg(test)]
+    /// Records the protocol version negotiated with the server (from the
+    /// LOGINACK token). This drives version-dependent decode paths such as the
+    /// pre-2005 4-byte DONE rowcount and the 2-byte ERROR/INFO LineNumber.
     pub(crate) fn set_version(&mut self, version: FeatureLevel) {
         self.version = version;
     }
@@ -127,6 +194,30 @@ mod tests {
         let mut ctx = Context::new();
         ctx.set_packet_size(8192);
         assert_eq!(ctx.packet_size(), 8192);
+    }
+
+    #[test]
+    fn command_timeout_defaults_to_none_and_roundtrips() {
+        let mut ctx = Context::new();
+        assert_eq!(ctx.command_timeout(), None);
+
+        ctx.set_command_timeout(Some(Duration::from_secs(5)));
+        assert_eq!(ctx.command_timeout(), Some(Duration::from_secs(5)));
+
+        ctx.set_command_timeout(None);
+        assert_eq!(ctx.command_timeout(), None);
+    }
+
+    #[test]
+    fn lossy_utf16_defaults_to_false_and_roundtrips() {
+        let mut ctx = Context::new();
+        assert!(!ctx.lossy_utf16());
+
+        ctx.set_lossy_utf16(true);
+        assert!(ctx.lossy_utf16());
+
+        ctx.set_lossy_utf16(false);
+        assert!(!ctx.lossy_utf16());
     }
 
     #[test]
