@@ -1,86 +1,86 @@
-[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=github-sponsors)](https://github.com/sponsors/MattJackson)
+<p align="center">
+  <a href="https://github.com/sponsors/MattJackson"><img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=github-sponsors" alt="Sponsor"></a>
+</p>
 
-<h1 align="center">Tiberius</h1>
+<h1 align="center">tiberius-ng</h1>
 
 <p align="center">
-  <b>A modern, async, pure-Rust Microsoft SQL Server (TDS) driver.</b><br>
-  Runtime-independent · TLS-first · TDS 7.2 → 8.0.
+  <b>An actively maintained, async, pure-Rust Microsoft SQL Server (TDS 7.2–8.0) driver.</b><br>
+  Runtime-agnostic · TLS-first (incl. TDS 8.0 strict &amp; FIPS/custom rustls providers) · Hardened &amp; audited.
 </p>
 
 <p align="center">
   <a href="https://crates.io/crates/tiberius-ng"><img src="https://img.shields.io/crates/v/tiberius-ng.svg" alt="crates.io"></a>
   <a href="https://docs.rs/tiberius-ng"><img src="https://docs.rs/tiberius-ng/badge.svg" alt="docs.rs"></a>
   <a href="https://crates.io/crates/tiberius-ng"><img src="https://img.shields.io/crates/d/tiberius-ng.svg" alt="downloads"></a>
+  <img src="https://img.shields.io/badge/MSRV-1.88-blue.svg" alt="MSRV 1.88">
   <a href="#license"><img src="https://img.shields.io/crates/l/tiberius-ng.svg" alt="license"></a>
   <br>
-  <a href="https://github.com/MattJackson/tiberius-ng/actions/workflows/test.yml"><img src="https://github.com/MattJackson/tiberius-ng/actions/workflows/test.yml/badge.svg?branch=dev" alt="tests"></a>
-  <a href="https://github.com/MattJackson/tiberius-ng/actions/workflows/security.yml"><img src="https://github.com/MattJackson/tiberius-ng/actions/workflows/security.yml/badge.svg?branch=dev" alt="security audit"></a>
-  <a href="https://codecov.io/gh/MattJackson/tiberius-ng"><img src="https://codecov.io/gh/MattJackson/tiberius-ng/branch/dev/graph/badge.svg" alt="coverage"></a>
+  <a href="https://github.com/MattJackson/tiberius-ng/actions/workflows/test.yml"><img src="https://github.com/MattJackson/tiberius-ng/actions/workflows/test.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/MattJackson/tiberius-ng/actions/workflows/security.yml"><img src="https://github.com/MattJackson/tiberius-ng/actions/workflows/security.yml/badge.svg?branch=main" alt="security audit"></a>
+  <a href="https://codecov.io/gh/MattJackson/tiberius-ng"><img src="https://codecov.io/gh/MattJackson/tiberius-ng/branch/main/graph/badge.svg" alt="coverage"></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs welcome"></a>
 </p>
 
 ---
 
-Tiberius speaks the TDS protocol directly, so you can talk to **Microsoft SQL
-Server** and **Azure SQL** from Rust on Linux, macOS and Windows — with no ODBC,
-no FreeTDS, and no C toolchain in the default build. It is not tied to any async
-runtime: give it anything implementing `AsyncRead + AsyncWrite` (Tokio or
-smol) and it does the rest.
+**`tiberius-ng`** speaks the Microsoft Tabular Data Stream (TDS) protocol directly in pure Rust—talking to **Microsoft SQL Server** and **Azure SQL** on Linux, macOS, and Windows with no ODBC, no FreeTDS, and no C database client. It is runtime-agnostic: pass any `AsyncRead + AsyncWrite` stream (Tokio, smol, or custom transports) and the driver handles framing, TLS, authentication, queries, stored procedures, transactions, and bulk loads.
 
-> ### ℹ️ About this project
+> ### About this project
 >
-> This is the **actively-maintained continuation** of the original
-> [`tiberius`](https://github.com/prisma/tiberius), which is no longer maintained
-> upstream. It is published on crates.io as **`tiberius-ng`** (the `tiberius`
-> name belongs to the original project) — but the **library is still imported as
-> `tiberius`**, so migrating is a one-line change. See [Installation](#installation).
+> `tiberius-ng` is the actively maintained continuation of [`tiberius`](https://github.com/tiberius-rs/tiberius), carrying every upstream fix together with TDS 8.0 strict encryption, pluggable per-connection `rustls` crypto providers (`rustls-no-provider`), `secrecy`-backed credential handling, bounded timeouts, and hardened wire decoders.
+>
+> The published crates.io package is **`tiberius-ng`** (with derive macro crate **`tiberius-ng-macros`**), while the Rust library target stays **`tiberius`**—so downstream code keeps `use tiberius::...` unchanged.
 
 ## Highlights
 
-- 🔌 **Runtime-agnostic** — works with Tokio and smol (any `AsyncRead + AsyncWrite`).
-- 🔐 **TLS-first, incl. TDS 8.0 "strict"** — `native-tls`, `rustls`, or vendored
-  OpenSSL; `hostname_in_certificate`, ALPN `tds/8.0`, and mutual-TLS client
-  certificates.
-- 🪪 **Every auth method** — SQL logins (password buffers zeroized), Windows
-  integrated auth (SSPI on Windows **and NTLM on Linux/macOS without Kerberos**),
-  Kerberos/GSSAPI, and Azure AD tokens.
-- 🧱 **Rich data access** — typed rows, `chrono`/`time`/`rust_decimal`/`bigdecimal`,
-  optional `serde`, streaming results, and column metadata (type, size, scale,
-  nullability, identity).
-- ⚡ **Real workloads** — bulk insert (whole-table or a column list), stored
-  procedures with **named parameters, OUT params and table-valued parameters**,
-  transactions, `IN (…)` list helpers, `MultiSubnetFailover`, and query
-  cancellation.
-- 🛡️ **Secure & audited** — CI enforces `cargo-deny` (zero advisories), and every
-  release is cut from a fully green pipeline.
+- **Runtime-agnostic async I/O** — works with Tokio, smol, or any `AsyncRead + AsyncWrite + Unpin + Send` stream.
+- **Modern TLS & TDS 8.0 "strict"** — `native-tls`, `rustls` (rustls 0.23 / `tokio-rustls` 0.26), `rustls-no-provider` (bring your own `CryptoProvider`, e.g. FIPS or `ring`, per connection via `Config::tls_crypto_provider`), or `vendored-openssl`; ALPN `tds/8.0`, `hostname_in_certificate`, mutual-TLS client certificates, additive multi-cert `trust_cert_ca`, in-memory `trust_cert_ca_bundle`, and optional `rustls-webpki-roots`.
+- **Complete authentication** — SQL logins, Windows SSPI on Windows, pure-Rust NTLM on Linux/macOS (`sspi-rs`, no Kerberos needed), Kerberos/GSSAPI on Unix (`integrated-auth-gssapi`), and Microsoft Entra ID / Azure AD tokens (`AuthMethod::aad_token`). Credentials are stored in `secrecy::SecretString` (zeroized on drop, redacted in `Debug`).
+- **Full SQL Server workloads** — parameterized queries, `IN (…)` helpers (incl. >2,100 params), stored procedures via `Command` with named/OUT params and table-valued parameters (`#[derive(TableValueRow)]` supporting `Copy`, owned, and borrowed fields), real TDS Transaction Manager requests, bulk insert with `SqlBulkCopyOption` flags, `ORDER` hints, and automatic `INSERT BULK` column collations, `MultiSubnetFailover`, and Attention-based query cancellation.
+- **Resilient & hardened** — bounded default handshake (15s) and command (30s) timeouts, an in-house ADO.NET-superset connection-string parser (handles `=` in passwords), legacy CP437/CP850 code pages, opt-in lossy UTF-16/code-page decoding, `Row::builder()` for unit tests, `cargo-deny` supply-chain auditing, and ~95% CI line coverage against live SQL Server.
 
 ## Installation
 
-The published crate is `tiberius-ng`; the library name stays `tiberius`:
+Add `tiberius-ng` to `Cargo.toml` (MSRV: **Rust 1.88**):
 
 ```toml
 [dependencies]
 tiberius = { package = "tiberius-ng", version = "0.14" }
 ```
 
-Your code imports it as usual — **no source changes**:
+Your code imports the crate as `tiberius`:
 
 ```rust
-use tiberius::{Client, Config, AuthMethod};
+use tiberius::{AuthMethod, Client, Config};
+```
+
+For pure-Rust TLS without native OpenSSL/Schannel/Secure Transport:
+
+```toml
+[dependencies]
+tiberius = { package = "tiberius-ng", version = "0.14", default-features = false, features = ["tds80", "rustls"] }
 ```
 
 <details>
-<summary>Migrating from the original <code>tiberius</code>?</summary>
+<summary>Migrating from <code>tiberius</code> 0.12 or <code>tiberius-ng</code> 0.13?</summary>
 
-Replace `tiberius = "0.12"` with the line above. The API is compatible and the
-import path is unchanged; you also gain the fixes and features in the
-[changelog](CHANGELOG.md).
+- **From `tiberius` 0.12:** replace `tiberius = "0.12"` with `tiberius = { package = "tiberius-ng", version = "0.14" }`. Import paths (`use tiberius::...`) are unchanged. Note the safer 0.14 defaults below.
+- **Key breaking changes in `0.14`:**
+  - `AuthMethod::AADToken` now wraps `secrecy::SecretString` instead of `String` (constructing via `AuthMethod::aad_token(...)` is unchanged).
+  - `Config::handshake_timeout` defaults to **15s** and `Config::command_timeout` defaults to **30s** (pass `None` to wait indefinitely).
+  - `Config::from_ado_string` / `from_jdbc_string` default omitted `Encrypt` to `EncryptionLevel::Required` (opt out explicitly with `Encrypt=false` or `Encrypt=DANGER_PLAINTEXT`).
+  - Repeated `Config::trust_cert_ca(...)` calls now accumulate instead of replacing, and empty CA files/bundles return an error.
+  - `BaseMetaDataColumn` adds `pub table_name: Option<String>` and `ColumnFlag` mid-bit positions now match MS-TDS §2.2.7.4.
+  - `sql-browser-async-std` is removed; use `sql-browser-tokio` or `sql-browser-smol`.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release notes.
 </details>
 
-## Quick start
+## Quick Start (Tokio)
 
-```rust
-use tiberius::{Client, Config, AuthMethod};
+```rust,no_run
+use tiberius::{AuthMethod, Client, Config};
 use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 
@@ -90,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     config.host("localhost");
     config.port(1433);
     config.authentication(AuthMethod::sql_server("SA", "<YourStrong@Passw0rd>"));
-    config.trust_cert(); // don't do this in production
+    config.trust_cert(); // Development only — use system roots or trust_cert_ca in production
 
     let tcp = TcpStream::connect(config.get_addr()).await?;
     tcp.set_nodelay(true)?;
@@ -109,125 +109,114 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-Prefer a connection string? `Config::from_ado_string("Server=tcp:localhost,1433;User Id=SA;Password=…;Encrypt=strict;")`
-and `Config::from_jdbc_string(…)` are both supported, or build one fluently with
-[`ConfigBuilder`](https://docs.rs/tiberius-ng/latest/tiberius/struct.ConfigBuilder.html).
+Prefer connection strings or a fluent builder? Both `Config::from_ado_string("Server=tcp:localhost,1433;User Id=SA;Password=…;Encrypt=strict;")`, `Config::from_jdbc_string(…)`, and [`ConfigBuilder`](https://docs.rs/tiberius-ng/latest/tiberius/struct.ConfigBuilder.html) (`Config::builder()`) are supported.
 
-## Documentation
+## TDS 8.0 Strict & Custom / FIPS `rustls` Providers
 
-- **[Guide](docs/GUIDE.md)** — a practical tour: connecting, config, TLS, auth,
-  querying, bulk insert, stored procedures/TVPs, transactions, and more.
-- **[API docs](https://docs.rs/tiberius-ng)** — the full reference on docs.rs.
-- **[`examples/`](examples/)** — runnable examples (tokio, bulk, named pipes, AAD).
-- **[TDS compatibility](docs/TDS_COMPATIBILITY.md)** — the protocol coverage matrix.
+Use `rustls-no-provider` when your application supplies its own `rustls::crypto::CryptoProvider` (for example, a FIPS-validated provider or `ring`) without pulling `aws-lc-rs` from `tokio-rustls`:
 
-## Feature flags
+```toml
+[dependencies]
+tiberius = { package = "tiberius-ng", version = "0.14", default-features = false, features = ["tds80", "rustls-no-provider"] }
+```
 
-| Flag | Purpose | Default |
+```rust,no_run
+use std::sync::Arc;
+use tiberius::{Config, EncryptionLevel};
+use tokio_rustls::rustls::{crypto::CryptoProvider, version};
+
+fn build_strict_tls13_config(provider: Arc<CryptoProvider>) -> tiberius::Result<Config> {
+    let mut config = Config::new();
+    config.host("sql.example.com");
+    config.port(1433);
+    config.encryption(EncryptionLevel::Strict); // TDS 8.0: TLS before pre-login, ALPN tds/8.0
+    config.tls_crypto_provider(provider, &[&version::TLS13])?;
+    Ok(config)
+}
+```
+
+`Config::tls_crypto_provider` preserves full certificate/hostname validation, client-certificate loading, and ALPN, rejects `trust_cert()` or encryption levels other than `Required`/`Strict` (rechecked before any wire I/O), and asserts that a FIPS provider yields a FIPS `ClientConfig`.
+
+## Feature Flags
+
+The three TLS backends (`native-tls`, `rustls` / `rustls-no-provider`, and `vendored-openssl`) are mutually exclusive.
+
+| Feature | Purpose | Default |
 |---|---|:---:|
 | `tds73` | TDS 7.3 date/time types (`date`, `time`, `datetime2`, `datetimeoffset`) | ✅ |
-| `tds80` | TDS 8.0 support incl. `EncryptionLevel::Strict` (requires a TLS backend) | ✅ |
-| `native-tls` | Encryption via the OS TLS stack (schannel / Secure Transport / OpenSSL) | ✅ |
-| `rustls` | Pure-Rust TLS via `rustls` (recommended on macOS/Apple) | |
-| `rustls-no-provider` | `rustls` without aws-lc-rs; bring your own provider (`Config::tls_crypto_provider` or the process default) | |
-| `rustls-webpki-roots` | Bundle Mozilla's root CA snapshot for `Config::trust_webpki_roots()` (implies `rustls`) | |
-| `vendored-openssl` | Statically-linked OpenSSL | |
-| `chrono` / `time` | Date-time values via `chrono` / the `time` crate | |
-| `rust_decimal` / `bigdecimal` | `numeric`/`decimal` via `Decimal` / `BigDecimal` | |
-| `serde` | `Serialize`/`Deserialize` for result types | |
-| `sql-browser-tokio` / `-smol` | Resolve named instances via SQL Browser | |
-| `integrated-auth-gssapi` | Kerberos/GSSAPI integrated auth (Unix) | |
-| `sspi-rs` | Windows-style NTLM auth on Linux/macOS without Kerberos | |
+| `tds80` | TDS 8.0 support incl. `EncryptionLevel::Strict` (implies `tds73`; requires a TLS backend) | ✅ |
+| `winauth` | Windows SSPI integrated authentication (Windows targets) | ✅ |
+| `native-tls` | TLS via the OS stack (Schannel / Secure Transport / OpenSSL) | ✅ |
+| `rustls` | Pure-Rust TLS via `rustls` 0.23 with `aws-lc-rs` (honors a process-installed `CryptoProvider`) | |
+| `rustls-no-provider` | `rustls` 0.23 backend without `aws-lc-rs`; supply a provider via `Config::tls_crypto_provider` or `CryptoProvider::install_default` | |
+| `rustls-webpki-roots` | Compiled-in Mozilla root CA store for `Config::trust_webpki_roots()` (implies `rustls`) | |
+| `vendored-openssl` | Statically linked OpenSSL via `opentls` | |
+| `time` | Date/time column conversions via the `time` crate (recommended) | |
+| `chrono` | Date/time column conversions via `chrono` (legacy; prefer `time`) | |
+| `rust_decimal` | `numeric` / `decimal` conversions via `rust_decimal::Decimal` | |
+| `bigdecimal` | `numeric` / `decimal` conversions via `bigdecimal::BigDecimal` | |
+| `serde` | `Serialize` / `Deserialize` for `Row`, `Column`, `ColumnData`, `Numeric`, and time/XML types | |
+| `sql-browser-tokio` | Resolve SQL Server named instances via SQL Browser on Tokio | |
+| `sql-browser-smol` | Resolve SQL Server named instances via SQL Browser on smol | |
+| `integrated-auth-gssapi` | Kerberos / GSSAPI integrated authentication on Unix (`libgssapi`) | |
+| `sspi-rs` | Pure-Rust Windows-style NTLM/SSPI authentication on Unix (no Kerberos required) | |
+| `all` | Curated full feature set using `native-tls` (convenience for testing/docs) | |
 
-The three TLS backends are mutually exclusive. See the [docs](https://docs.rs/tiberius-ng)
-for the full API.
+## Encryption, Trust & Authentication
 
-## Runtimes
+- **Encryption levels:** `EncryptionLevel::Required` (default), `Strict` (TDS 8.0, TLS 1.2/1.3 + ALPN `tds/8.0`), `Off`, and `NotSupported`.
+- **Server trust:** OS trust store by default; layer additional CAs with `Config::trust_cert_ca(path)` (multi-cert PEM/DER, additive) or `Config::trust_cert_ca_bundle(bytes)` (in-memory PEM/DER), or select bundled Mozilla roots with `Config::trust_webpki_roots()` (`rustls-webpki-roots`). Override SNI/verification hostname with `Config::hostname_in_certificate(…)`, and present mutual-TLS client identities with `Config::client_certificate(…)` / `Config::client_certificate_pkcs12(…)`.
+- **Authentication:** `AuthMethod::sql_server(user, password)`, `AuthMethod::windows(user, password)` (Windows SSPI or Unix `sspi-rs`), `AuthMethod::Integrated` (Windows SSPI or Unix `integrated-auth-gssapi`), and `AuthMethod::aad_token(token)` for Microsoft Entra ID / Azure AD.
+- **Timeouts:** runtime-agnostic `Config::handshake_timeout(Some(…))` (default 15s) and `Config::command_timeout(Some(…))` (default 30s, per-token stall bound); pass `None` to disable either bound.
 
-Tiberius takes any `AsyncRead + AsyncWrite` socket, so it runs under:
+## Runtimes & Connection Pooling
 
-- **Tokio** — wrap the stream with `tokio_util::compat`.
-- **smol** — pass the `TcpStream` directly.
+Tiberius accepts any `AsyncRead + AsyncWrite + Unpin + Send` transport:
 
-Connection pooling is delegated to the async pool crates — this keeps Tiberius
-runtime-agnostic and lets the connection lifecycle evolve independently of the
-driver. Use [`bb8`](https://crates.io/crates/bb8),
-[`deadpool`](https://crates.io/crates/deadpool) or
-[`mobc`](https://crates.io/crates/mobc); see the
-[pooling guide](docs/GUIDE.md#connection-pooling) for a ready-to-copy `bb8`
-manager.
+- **Tokio:** wrap `tokio::net::TcpStream` with `tokio_util::compat::TokioAsyncWriteCompatExt::compat_write()`.
+- **smol:** pass `async_net::TcpStream` directly.
 
-## Encryption & authentication
+Connection pooling is intentionally delegated to ecosystem pool crates—[`bb8`](https://crates.io/crates/bb8), [`deadpool`](https://crates.io/crates/deadpool), or [`mobc`](https://crates.io/crates/mobc). See the [pooling guide](docs/GUIDE.md#connection-pooling) for a copy-pasteable `bb8` manager.
 
-Encryption levels: `NotSupported`, `Off`, `Required` (default), and **`Strict`**
-(TDS 8.0, TLS before the pre-login). Validate against a specific certificate name
-with `Config::hostname_in_certificate(…)`, and present a client certificate for
-mutual TLS with `Config::client_certificate(…)`.
+## SQL Server & TDS Compatibility
 
-Authentication methods: `AuthMethod::sql_server(...)`, `AuthMethod::windows(...)`
-(SSPI on Windows, `sspi-rs` NTLM on Unix), `AuthMethod::Integrated` (Kerberos on
-Unix with `integrated-auth-gssapi`), and `AuthMethod::aad_token(...)` for Azure AD.
-
-## Compatibility
-
-| SQL Server | Status |
+| Target | Status |
 |---|---|
-| 2022, 2019, 2017 | Tested in CI (Linux containers) |
-| Azure SQL Database / Managed Instance | Supported (`Encrypt=strict` / AAD) |
+| SQL Server 2022, 2019, 2017 | Tested in CI (Linux containers & Windows) |
+| Azure SQL Database & Managed Instance | Supported (`Encrypt=strict`, Entra ID / AAD tokens) |
 | Azure SQL Edge | Tested in CI |
-| 2016 → 2005 | Supported via the TDS protocol |
+| SQL Server 2016 – 2005 | Supported via TDS 7.2 – 7.4 |
 
-Protocol coverage spans **TDS 7.2 through 8.0** — see
-[`docs/TDS_COMPATIBILITY.md`](docs/TDS_COMPATIBILITY.md) for the full
-message/token/type matrix.
+Protocol coverage spans **TDS 7.2 through 8.0**—see [`docs/TDS_COMPATIBILITY.md`](docs/TDS_COMPATIBILITY.md) for the full message, token, and type matrix.
 
-## Testing
+## Documentation & Examples
 
-Unit tests run with `cargo test`. Integration tests need a live server; the
-easiest way is the bundled helper:
+- **[User Guide](docs/GUIDE.md)** — connecting, TLS, authentication, queries, bulk insert, stored procedures/TVPs, transactions, and pooling.
+- **[API Reference](https://docs.rs/tiberius-ng)** — full rustdoc on docs.rs.
+- **[Examples](examples/)** — runnable Tokio, bulk insert, named pipes, and Azure AD / Entra ID examples.
+- **[TDS Compatibility Matrix](docs/TDS_COMPATIBILITY.md)** — detailed MS-TDS coverage.
+- **[Changelog](CHANGELOG.md)** — release history and upgrade notes.
+
+## Testing & Security
+
+Run offline unit tests with `cargo test --lib`. To run the full integration suite against a local SQL Server container:
 
 ```bash
-./docker/test-server.sh              # starts SQL Server (docker or podman)
+./docker/test-server.sh
 export TIBERIUS_TEST_CONNECTION_STRING="server=tcp:localhost,1433;user=SA;password=<YourStrong@Passw0rd>;TrustServerCertificate=true"
 cargo test --features all
 ```
 
-CI follows the `dev → qa → main` lifecycle:
-
-- **PRs and `dev`** run a fast lane — lint, unit tests, and one integration smoke
-  (SQL Server 2022) — so day-to-day iteration stays quick.
-- **`qa`** runs the full UAT: the integration suite against SQL Server
-  2017 / 2019 / 2022 / 2025 and Azure SQL Edge across every feature combination,
-  plus Windows (integrated auth) and macOS builds. A green `qa` means the release
-  is ready.
-- **`main`** is a fast promotion from an already-green `qa`; tagging `v*` triggers
-  the release workflow (verify → publish to crates.io → GitHub release).
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+Supply-chain security is enforced in CI with [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) ([`deny.toml`](deny.toml)). Please report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/MattJackson/tiberius-ng/security/advisories/new); see [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
-Contributions are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[Code of Conduct](CODE_OF_CONDUCT.md). Target PRs at the `dev` branch. Bugs and
-feature requests go in the [issue tracker](https://github.com/MattJackson/tiberius-ng/issues).
-
-## Security
-
-Supply-chain security is enforced in CI with
-[`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) (see [`deny.toml`](deny.toml)):
-any vulnerability or yanked crate in the built graph fails the build. Report
-vulnerabilities privately via
-[GitHub Security Advisories](https://github.com/MattJackson/tiberius-ng/security/advisories/new).
+Contributions are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md). Open PRs against `dev`, and file bugs or feature requests on [GitHub Issues](https://github.com/MattJackson/tiberius-ng/issues).
 
 ## License
 
-Licensed under either of [Apache-2.0](LICENSE-APACHE.txt) or [MIT](LICENSE-MIT.txt)
-at your option. Unless you explicitly state otherwise, any contribution you submit
-shall be dual-licensed as above, without additional terms.
+Dual-licensed under either [Apache-2.0](LICENSE-APACHE.txt) or [MIT](LICENSE-MIT.txt) at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project shall be dual-licensed as above, without any additional terms or conditions.
 
 ## Acknowledgements
 
-Built on the excellent foundation of the original
-[`tiberius`](https://github.com/prisma/tiberius) by Prisma and its contributors.
-This fork carries that work forward — thank you to everyone who has contributed
-patches, past and present.
+Built on the foundation of the original [`tiberius`](https://github.com/tiberius-rs/tiberius) project and its many contributors.
