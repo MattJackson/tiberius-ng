@@ -21,7 +21,7 @@ use crate::{
     result::ExecuteResult,
     tds::{
         codec::{self, IteratorJoin},
-        stream::{QueryStream, TokenStream},
+        stream::{BatchStream, QueryStream, TokenStream},
     },
     BulkLoadRequest, MetaDataColumn, SqlReadBytes, ToSql,
 };
@@ -292,6 +292,82 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         result.forward_to_metadata().await?;
 
         Ok(result)
+    }
+
+    /// Execute a batch as [`simple_query`] does, but stream everything the
+    /// server sends back for it, in order: result sets and their rows, and also
+    /// informational messages (`PRINT`, low-severity `RAISERROR`), every error
+    /// with its line, row counts, and changes of database and transaction. See
+    /// [`BatchItem`].
+    ///
+    /// This is meant for tools that run what a user typed, the way `sqlcmd` or
+    /// SQL Server Management Studio do. To just read rows, [`simple_query`] is
+    /// easier to use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch cannot be sent. Errors the server reports
+    /// while running it are [`BatchItem::Error`] items: a batch can go on after
+    /// one, and so does the stream. The stream itself fails only when the
+    /// connection or the protocol does.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use tiberius::Config;
+    /// # use tokio_util::compat::TokioAsyncWriteCompatExt;
+    /// # use std::env;
+    /// use futures_util::stream::TryStreamExt;
+    /// use tiberius::BatchItem;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let c_str = env::var("TIBERIUS_TEST_CONNECTION_STRING").unwrap_or(
+    /// #     "server=tcp:localhost,1433;integratedSecurity=true;TrustServerCertificate=true".to_owned(),
+    /// # );
+    /// # let config = Config::from_ado_string(&c_str)?;
+    /// # let tcp = tokio::net::TcpStream::connect(config.get_addr()).await?;
+    /// # tcp.set_nodelay(true)?;
+    /// # let mut client = tiberius::Client::connect(config, tcp.compat_write()).await?;
+    /// let mut stream = client.batch("PRINT 'working'; SELECT 1 AS a; SELECT 1/0").await?;
+    ///
+    /// while let Some(item) = stream.try_next().await? {
+    ///     match item {
+    ///         BatchItem::Message(m) => println!("{}", m.message),
+    ///         BatchItem::Row(row) => println!("{row:?}"),
+    ///         BatchItem::Count(n) => println!("({n} rows affected)"),
+    ///         BatchItem::Error(e) => eprintln!("Line {}: {}", e.line(), e.message()),
+    ///         _ => (),
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Warning
+    ///
+    /// As with [`simple_query`], do not build the batch from untrusted input;
+    /// use [`query`] with parameters for that.
+    ///
+    /// [`simple_query`]: #method.simple_query
+    /// [`query`]: #method.query
+    /// [`BatchItem`]: crate::BatchItem
+    /// [`BatchItem::Error`]: crate::BatchItem::Error
+    pub async fn batch<'a, 'b>(
+        &'a mut self,
+        query: impl Into<Cow<'b, str>>,
+    ) -> crate::Result<BatchStream<'a>>
+    where
+        'a: 'b,
+    {
+        self.connection.flush_stream().await?;
+
+        let req = BatchRequest::new(query, self.connection.context().transaction_descriptor());
+
+        let id = self.connection.context_mut().next_packet_id();
+        self.connection.send(PacketHeader::batch(id), req).await?;
+
+        let ts = TokenStream::new(&mut self.connection);
+        Ok(BatchStream::new(ts.try_unfold()))
     }
 
     /// Execute a `BULK INSERT` statement, efficiently storing a large number of
