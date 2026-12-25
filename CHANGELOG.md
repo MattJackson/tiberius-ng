@@ -13,6 +13,14 @@ version 0.12.3 reflect the history of the upstream project prior to the fork.
 
 ## [Unreleased]
 
+### Added
+
+- **`Client::batch`**: runs a batch like `simple_query` and streams everything
+  the server sends back for it, in order, as `BatchItem`s: result sets and rows,
+  informational messages (`PRINT`, low-severity `RAISERROR`), every error with
+  its line instead of only the first, row counts, and database and transaction
+  changes. For tools that run what a user typed, such as SQL consoles.
+
 ## [0.14.0] - 2026-12-17
 
 Full synchronization with upstream `tiberius` (`0.13.0` + post-`0.13.0` fixes)

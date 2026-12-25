@@ -429,6 +429,162 @@ impl<'a> Stream for QueryStream<'a> {
     }
 }
 
+/// A message from the server that isn't an error: `PRINT`, `RAISERROR` of
+/// severity 10 or less, `DBCC` output.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ServerMessage {
+    /// The message number (0 for `PRINT`).
+    pub number: u32,
+    /// Its state, telling apart where the same message was raised.
+    pub state: u8,
+    /// Severity, 10 or less.
+    pub class: u8,
+    /// The text.
+    pub message: String,
+    /// The procedure that sent it, if any.
+    pub procedure: String,
+    /// The line in the batch or procedure.
+    pub line: u32,
+}
+
+/// One thing a batch sends back (see [`Client::batch`]).
+///
+/// [`Client::batch`]: crate::Client::batch
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BatchItem {
+    /// A result set begins; its rows follow.
+    Metadata(ResultMetadata),
+    /// A row of the current result set.
+    Row(Row),
+    /// A message that isn't an error.
+    Message(ServerMessage),
+    /// An error. The batch may go on after it.
+    Error(crate::error::TokenError),
+    /// A statement finished, having affected or returned this many rows
+    /// (not sent with `SET NOCOUNT ON`).
+    Count(u64),
+    /// The current database changed (`USE`): its new name.
+    Database(String),
+    /// A transaction began (true), or ended (false).
+    Transaction(bool),
+}
+
+/// The stream of [`BatchItem`]s of a batch, as returned by [`Client::batch`].
+///
+/// Like [`QueryStream`], it should be polled empty before sending another
+/// request; otherwise the rest is flushed first.
+///
+/// [`Client::batch`]: crate::Client::batch
+pub struct BatchStream<'a> {
+    token_stream: BoxStream<'a, crate::Result<ReceivedToken>>,
+    columns: Option<Arc<Vec<Column>>>,
+    result_set_index: Option<usize>,
+    /// An error was handed over as an item; the token stream ends with the
+    /// first again, which isn't then a failure of the stream.
+    errors: bool,
+}
+
+impl<'a> BatchStream<'a> {
+    pub(crate) fn new(token_stream: BoxStream<'a, crate::Result<ReceivedToken>>) -> Self {
+        Self {
+            token_stream,
+            columns: None,
+            result_set_index: None,
+            errors: false,
+        }
+    }
+}
+
+impl<'a> Debug for BatchStream<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchStream").finish()
+    }
+}
+
+impl<'a> Stream for BatchStream<'a> {
+    type Item = crate::Result<BatchItem>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Self::Item>> {
+        use crate::tds::codec::TokenEnvChange;
+        let this = self.get_mut();
+
+        loop {
+            let token = match ready!(this.token_stream.poll_next_unpin(cx)) {
+                Some(Ok(token)) => token,
+                Some(Err(crate::Error::Server(_))) if this.errors => return Poll::Ready(None),
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => return Poll::Ready(None),
+            };
+
+            let item = match token {
+                ReceivedToken::NewResultset(meta) => {
+                    let columns = meta
+                        .columns
+                        .iter()
+                        .map(|x| Column {
+                            name: x.col_name.to_string(),
+                            column_type: ColumnType::from(&x.base.ty),
+                        })
+                        .collect::<Vec<_>>();
+                    let columns = Arc::new(columns);
+                    this.columns = Some(columns.clone());
+                    this.result_set_index = this.result_set_index.map(|i| i + 1);
+                    BatchItem::Metadata(ResultMetadata {
+                        columns,
+                        result_index: *this.result_set_index.get_or_insert(0),
+                    })
+                }
+                ReceivedToken::Row(data) => {
+                    let Some(columns) = this.columns.as_ref() else {
+                        return Poll::Ready(Some(Err(crate::Error::Protocol(
+                            "ROW token arrived before any column metadata".into(),
+                        ))));
+                    };
+                    BatchItem::Row(Row {
+                        columns: columns.clone(),
+                        data,
+                        result_index: this.result_set_index.unwrap_or(0),
+                    })
+                }
+                ReceivedToken::Info(info) => BatchItem::Message(ServerMessage {
+                    number: info.number,
+                    state: info.state,
+                    class: info.class,
+                    message: info.message,
+                    procedure: info.procedure,
+                    line: info.line,
+                }),
+                ReceivedToken::Error(error) => {
+                    this.errors = true;
+                    BatchItem::Error(error)
+                }
+                // A statement's count: of the batch's, or of one inside a
+                // procedure it ran (not the procedure's own total).
+                ReceivedToken::Done(done) | ReceivedToken::DoneInProc(done)
+                    if done.has_count() && !done.is_attention() =>
+                {
+                    BatchItem::Count(done.rows())
+                }
+                ReceivedToken::EnvChange(TokenEnvChange::Database { new, .. }) => {
+                    BatchItem::Database(new)
+                }
+                ReceivedToken::EnvChange(TokenEnvChange::BeginTransaction(_)) => {
+                    BatchItem::Transaction(true)
+                }
+                ReceivedToken::EnvChange(
+                    TokenEnvChange::CommitTransaction
+                    | TokenEnvChange::RollbackTransaction
+                    | TokenEnvChange::DefectTransaction,
+                ) => BatchItem::Transaction(false),
+                _ => continue,
+            };
+            return Poll::Ready(Some(Ok(item)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +856,139 @@ mod tests {
         .await
         .expect("into_row_stream");
         assert_eq!(rows.len(), 3);
+    }
+
+    fn info(message: &str) -> ReceivedToken {
+        ReceivedToken::Info(crate::tds::codec::TokenInfo {
+            number: 0,
+            state: 1,
+            class: 0,
+            message: message.into(),
+            server: "srv".into(),
+            procedure: String::new(),
+            line: 3,
+        })
+    }
+
+    fn server_error(code: u32) -> crate::error::TokenError {
+        crate::error::TokenError {
+            code,
+            state: 1,
+            class: 16,
+            message: format!("error {code}"),
+            server: "srv".into(),
+            procedure: String::new(),
+            line: 2,
+        }
+    }
+
+    fn result_set(name: &'static str) -> ReceivedToken {
+        use crate::tds::codec::{
+            BaseMetaDataColumn, FixedLenType, MetaDataColumn, TokenColMetaData, TypeInfo,
+        };
+        ReceivedToken::NewResultset(Arc::new(TokenColMetaData {
+            columns: vec![MetaDataColumn {
+                base: BaseMetaDataColumn {
+                    flags: Default::default(),
+                    ty: TypeInfo::FixedLen(FixedLenType::Int4),
+                    table_name: None,
+                },
+                col_name: name.into(),
+            }],
+        }))
+    }
+
+    /// The items of a batch that got `tokens`, in short.
+    async fn batch(tokens: Vec<crate::Result<ReceivedToken>>) -> Vec<String> {
+        BatchStream::new(stream::iter(tokens).boxed())
+            .map(|item| match item {
+                Ok(BatchItem::Metadata(m)) => {
+                    format!("set {} {}", m.result_index(), m.columns()[0].name())
+                }
+                Ok(BatchItem::Row(r)) => format!("row {}", r.result_index()),
+                Ok(BatchItem::Message(m)) => format!("message {} line {}", m.message, m.line),
+                Ok(BatchItem::Error(e)) => format!("error {}", e.code()),
+                Ok(BatchItem::Count(n)) => format!("count {n}"),
+                Ok(BatchItem::Database(name)) => format!("database {name}"),
+                Ok(BatchItem::Transaction(open)) => format!("transaction {open}"),
+                Err(e) => format!("failed: {e}"),
+            })
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn batch_yields_everything_in_order() {
+        use crate::tds::codec::{TokenDone, TokenEnvChange};
+        let items = batch(vec![
+            Ok(ReceivedToken::EnvChange(TokenEnvChange::Database {
+                old: "master".into(),
+                new: "shop".into(),
+            })),
+            Ok(info("hello")),
+            Ok(result_set("a")),
+            Ok(ReceivedToken::Row(TokenRow::new())),
+            Ok(ReceivedToken::Done(TokenDone::with_count(1))),
+            Ok(ReceivedToken::EnvChange(TokenEnvChange::BeginTransaction(
+                [1; 8],
+            ))),
+            // `SET NOCOUNT ON`: finished, but nothing was counted.
+            Ok(ReceivedToken::Done(TokenDone::default())),
+            Ok(ReceivedToken::EnvChange(TokenEnvChange::CommitTransaction)),
+            Ok(result_set("b")),
+            Ok(ReceivedToken::Row(TokenRow::new())),
+            Ok(ReceivedToken::DoneInProc(TokenDone::with_count(0))),
+            Ok(ReceivedToken::DoneProc(TokenDone::with_count(9))),
+        ])
+        .await;
+        assert_eq!(
+            items,
+            [
+                "database shop",
+                "message hello line 3",
+                "set 0 a",
+                "row 0",
+                "count 1",
+                "transaction true",
+                "transaction false",
+                "set 1 b",
+                "row 1",
+                "count 0",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_goes_on_after_an_error_and_ends_without_repeating_it() {
+        use crate::error::Error;
+        // The token stream reports the first error again when it ends.
+        let items = batch(vec![
+            Ok(ReceivedToken::Error(server_error(208))),
+            Ok(info("still running")),
+            Ok(ReceivedToken::Error(server_error(8134))),
+            Err(Error::Server(server_error(208))),
+        ])
+        .await;
+        assert_eq!(
+            items,
+            ["error 208", "message still running line 3", "error 8134"]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_fails_when_the_connection_does() {
+        let items = batch(vec![
+            Ok(ReceivedToken::Error(server_error(208))),
+            Err(crate::Error::Protocol("cut off".into())),
+        ])
+        .await;
+        assert_eq!(items.len(), 2);
+        assert!(items[1].starts_with("failed:"), "{items:?}");
+    }
+
+    #[tokio::test]
+    async fn batch_row_before_metadata_is_a_protocol_error() {
+        let items = batch(vec![Ok(ReceivedToken::Row(TokenRow::new()))]).await;
+        assert!(items[0].starts_with("failed:"), "{items:?}");
     }
 }

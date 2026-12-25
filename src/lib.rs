@@ -249,7 +249,9 @@ pub use tds::{
     },
     collation::Collation,
     numeric,
-    stream::{CommandReturnValue, CommandStream, QueryStream},
+    stream::{
+        BatchItem, BatchStream, CommandReturnValue, CommandStream, QueryStream, ServerMessage,
+    },
     time, xml, EncryptionLevel,
 };
 pub use to_sql::{IntoSql, ToSql};

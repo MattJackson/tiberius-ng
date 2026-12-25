@@ -3182,3 +3182,44 @@ where
 
     Ok(())
 }
+
+#[test_on_runtimes]
+async fn batch_streams_messages_errors_and_counts<S>(mut conn: tiberius::Client<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    use tiberius::BatchItem;
+
+    let sql = "SET NOCOUNT OFF;\nPRINT 'hello';\nSELECT 1 AS a UNION ALL SELECT 2;\nSELECT 1/0 AS b;\nBEGIN TRAN;\nCOMMIT;\nUSE master;";
+    let items: Vec<BatchItem> = conn.batch(sql).await?.try_collect().await?;
+
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, BatchItem::Message(m) if m.message == "hello" && m.line == 2)));
+    assert_eq!(
+        2,
+        items
+            .iter()
+            .filter(|i| matches!(i, BatchItem::Row(r) if r.result_index() == 0))
+            .count()
+    );
+    assert!(items.iter().any(|i| matches!(i, BatchItem::Count(2))));
+    // Division by zero: reported with its line, and the batch goes on.
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, BatchItem::Error(e) if e.code() == 8134 && e.line() == 4)));
+    let transactions: Vec<bool> = items
+        .iter()
+        .filter_map(|i| match i {
+            BatchItem::Transaction(open) => Some(*open),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vec![true, false], transactions);
+
+    // The connection can be used again.
+    let row = conn.simple_query("SELECT 3").await?.into_row().await?;
+    assert_eq!(Some(3i32), row.unwrap().get(0));
+
+    Ok(())
+}

@@ -71,10 +71,25 @@ impl TokenDone {
         self.status.contains(DoneStatus::Attention)
     }
 
+    /// `true` when the row count is a valid count: the `DONE_COUNT` status bit
+    /// is set, which it isn't with `SET NOCOUNT ON` (MS-TDS section 2.2.7.6).
+    pub(crate) fn has_count(&self) -> bool {
+        self.status.contains(DoneStatus::Count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_count(rows: u64) -> Self {
+        TokenDone {
+            status: DoneStatus::Count.into(),
+            cur_cmd: 0,
+            done_rows: rows,
+        }
+    }
+
     pub(crate) fn rows(&self) -> u64 {
         // The row count is only meaningful when the DONE_COUNT status bit is
         // set (MS-TDS §2.2.7.6); otherwise the field is not a valid count.
-        if self.status.contains(DoneStatus::Count) {
+        if self.has_count() {
             self.done_rows
         } else {
             0
